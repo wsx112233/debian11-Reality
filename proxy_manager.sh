@@ -1387,8 +1387,10 @@ gen_xray_keys() {
   local out priv pub uuid short_id
   out=$("$XRAY_BIN" x25519 2>/dev/null) || die "xray x25519 密钥生成失败"
   # 兼容旧版 "Private key:" / "Public key:" 与新版 "PrivateKey:" / "Password:"(即公钥)
-  priv=$(echo "$out" | grep -iE '^(PrivateKey|Private key)\s*:' | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '[:space:]')
-  pub=$(echo "$out" | grep -iE '^(PublicKey|Public key|Password)\s*:' | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '[:space:]')
+  # grep returns 1 when a release changes its labels.  Keep that non-match
+  # from tripping set -e/pipefail so the awk compatibility fallback can run.
+  priv=$(echo "$out" | grep -iE '^(PrivateKey|Private key)\s*:' | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '[:space:]' || true)
+  pub=$(echo "$out" | grep -iE '^(PublicKey|Public key|Password)\s*:' | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '[:space:]' || true)
   if [[ -z "$priv" ]]; then
     priv=$(echo "$out" | awk 'BEGIN{IGNORECASE=1} /Private/{print $NF; exit}')
   fi
