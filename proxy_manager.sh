@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-readonly SCRIPT_VERSION="1.9.0"
+readonly SCRIPT_VERSION="1.11.0"
 
-# Cloudflare 橙云 HTTPS 回源端口（本脚本 VLESS+WS 固定 SSL=Full，源站必须 TLS）
+# Cloudflare 橙云 HTTPS 回源端口（本脚本 VLESS+WS / VLESS+XHTTP 固定 SSL=Full，源站必须 TLS）
 # https://developers.cloudflare.com/fundamentals/reference/network-ports/
 readonly CF_HTTPS_ORIGIN_PORTS=(8443 2053 2083 2087 2096 443)
 # 保留 HTTP 列表仅用于诊断提示（不再作为安装选项）
@@ -29,6 +29,7 @@ readonly VER_CACHE_TTL=3600
 readonly SNI_CACHE_TTL=43200
 readonly SNI_PROBE_TIMEOUT=3
 readonly SNI_PROBE_PARALLEL=8
+readonly SNI_PROBE_ROUNDS=2
 readonly DL_CONNECT_TIMEOUT=15
 readonly DL_MAX_TIME=600
 
@@ -41,7 +42,7 @@ readonly HY2_GITHUB_API="https://api.github.com/repos/apernet/hysteria/releases/
 readonly XRAY_FALLBACK_TAGS=("v25.12.8" "v25.9.11" "v25.6.8" "v25.3.6" "v1.8.24")
 readonly HY2_FALLBACK_TAGS=("app/v2.6.1" "app/v2.5.0")
 
-# 精选 REALITY SNI 池：优先具备完整 TLS 1.3 能力、响应稳定、不易触发风控的域名
+# 高稳定 SNI 池：TLS 1.3 成熟、响应稳定、抗封锁表现好
 readonly SNI_POOL=(
   "www.apple.com"
   "gateway.icloud.com"
@@ -50,14 +51,16 @@ readonly SNI_POOL=(
   "dl.google.com"
   "www.gstatic.com"
   "www.fastly.com"
-  "www.nvidia.com"
-  "www.amd.com"
-  "www.samsung.com"
   "www.mozilla.org"
   "addons.mozilla.org"
   "www.ubuntu.com"
-  "releases.ubuntu.com"
-  "www.jsdelivr.com"
+)
+
+readonly SNI_STABLE_FALLBACKS=(
+  "www.apple.com"
+  "www.cloudflare.com"
+  "dl.google.com"
+  "www.mozilla.org"
 )
 
 readonly FINGERPRINT_POOL=("chrome" "safari" "firefox" "edge")
@@ -95,7 +98,7 @@ readonly PORT_HIGH_MIN=20000
 readonly PORT_HIGH_MAX=60000
 
 #-------------------------------------------------------------------------------
-#  日志与 UI（日志一律 stderr，避免污染命令替换）
+#  日志与 UI
 #-------------------------------------------------------------------------------
 log_info()  { echo -e "  ${C_CYAN}●${C_RESET} $*" >&2; }
 log_ok()    { echo -e "  ${C_GREEN}✔${C_RESET} $*" >&2; }
@@ -194,12 +197,22 @@ refresh_share_file() {
   if is_reality_installed; then
     share_append_link "REALITY" "$(build_vless_link "$(get_public_ip)")"
   fi
+  if is_rxh_installed; then
+    share_append_link "XHTTP-REALITY" "$(build_reality_xhttp_link "$(get_public_ip)")"
+  fi
   if is_ws_installed; then
     local host ip4
     host=$(state_get "XRAY_WS_HOST")
     ip4=$(get_public_ipv4 2>/dev/null || true)
     share_append_link "VLESS-WS-CF" "$(build_ws_link "$host")"
     share_append_link "VLESS-WS-direct" "$(build_ws_link "${ip4:-$host}" "direct")"
+  fi
+  if is_xhttp_installed; then
+    local xhost xip4
+    xhost=$(state_get "XRAY_XHTTP_HOST")
+    xip4=$(get_public_ipv4 2>/dev/null || true)
+    share_append_link "VLESS-XHTTP-CF" "$(build_xhttp_link "$xhost")"
+    share_append_link "VLESS-XHTTP-direct" "$(build_xhttp_link "${xip4:-$xhost}" "direct")"
   fi
   if is_hy2_installed; then
     local hy2_l
@@ -285,7 +298,6 @@ random_high_port() {
   die "无法找到空闲高位端口"
 }
 
-# 随机 WebSocket 路径（避免常见 WAF/静态缓存特征）
 random_ws_path() {
   local a b c
   a=$(openssl rand -hex 6 2>/dev/null || printf '%x' $((RANDOM * RANDOM)))
@@ -301,7 +313,19 @@ random_ws_path() {
   esac
 }
 
-# 随机 REALITY spiderX 路径
+random_xhttp_path() {
+  local a b
+  a=$(openssl rand -hex 6 2>/dev/null || printf '%x' $((RANDOM * RANDOM)))
+  b=$(openssl rand -hex 4 2>/dev/null || printf '%x' $RANDOM)
+  case $((RANDOM % 5)) in
+    0) echo "/xhttp/${a}" ;;
+    1) echo "/api/v2/${a}${b}" ;;
+    2) echo "/data/${a}/${b}" ;;
+    3) echo "/edge/${a}" ;;
+    *) echo "/${a}/${b}" ;;
+  esac
+}
+
 random_spider_x() {
   local s
   s=$(openssl rand -hex 4 2>/dev/null || printf '%x' $RANDOM)
@@ -313,7 +337,6 @@ random_spider_x() {
   esac
 }
 
-# 随机客户端指纹
 random_fingerprint() {
   echo "${FINGERPRINT_POOL[$((RANDOM % ${#FINGERPRINT_POOL[@]}))]}"
 }
@@ -353,6 +376,31 @@ pick_ws_path() {
   printf '%s\n' "$path"
 }
 
+pick_xhttp_path() {
+  local suggested path
+  suggested=$(random_xhttp_path)
+  echo -e "  ${C_DIM}XHTTP 路径 · 随机 ${suggested}${C_RESET}" >&2
+  path=$(ask "路径（回车采用随机）" "$suggested")
+  [[ "$path" == /* ]] || path="/${path}"
+  path=$(echo "$path" | tr -d '[:space:]')
+  printf '%s\n' "$path"
+}
+
+pick_xhttp_mode() {
+  local choice
+  echo -e "  ${C_DIM}XHTTP 模式: auto(自动) | packet-up(分包上行，抗分析) | stream-up(流式上行)${C_RESET}" >&2
+  choice=$(ask "XHTTP 模式" "auto")
+  case "${choice,,}" in
+    auto|packet-up|stream-up)
+      printf '%s\n' "${choice,,}"
+      ;;
+    *)
+      log_warn "无效模式，使用 auto" >&2
+      printf 'auto\n'
+      ;;
+  esac
+}
+
 _first_free_port() {
   local p
   for p in "$@"; do
@@ -371,12 +419,12 @@ _is_cf_https_port() {
 }
 
 pick_cf_origin_port() {
+  local label="${1:-源站}"
   local suggested p
-  state_set "XRAY_WS_CF_MODE" "https"
   suggested=$(_first_free_port "${CF_HTTPS_ORIGIN_PORTS[@]}") || suggested="8443"
-  log_tip "CF SSL=Full · 端口 ${CF_HTTPS_ORIGIN_PORTS[*]}"
+  log_tip "CF SSL=Full · ${label}端口 ${CF_HTTPS_ORIGIN_PORTS[*]}"
   while true; do
-    p=$(ask "源站端口" "$suggested")
+    p=$(ask "${label}端口" "$suggested")
     if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
       log_warn "请输入有效端口" >&2
       continue
@@ -396,6 +444,32 @@ pick_cf_origin_port() {
     printf '%s\n' "$p"
     return 0
   done
+}
+
+prompt_cf_domain() {
+  local state_key="$1" label="${2:-域名 Host/SNI}"
+  local ip4 ip6 last_host def_host host
+  ip4=$(get_public_ipv4 2>/dev/null || true)
+  ip6=$(get_public_ipv6 2>/dev/null || true)
+  last_host=$(state_get "$state_key")
+  def_host=""
+  if [[ -n "$last_host" ]] && ! is_ipv4 "$last_host" && ! is_ipv6 "$last_host"; then
+    def_host="$last_host"
+  fi
+  [[ -n "$ip4" ]] && log_tip "CF DNS A → ${ip4}" >&2
+  [[ -n "$ip6" ]] && log_tip "CF DNS AAAA → ${ip6}" >&2
+  if [[ -n "$def_host" ]]; then
+    host=$(ask "${label}（勿填 IP）" "$def_host")
+  else
+    host=$(ask "${label}（如 yx.example.com）" "")
+  fi
+  host=$(echo "$host" | tr -d '[:space:]')
+  while [[ -z "$host" ]] || is_ipv4 "$host" || is_ipv6 "$host"; do
+    log_warn "请填写 Cloudflare 橙云域名（不是 IP）" >&2
+    host=$(ask "${label}" "")
+    host=$(echo "$host" | tr -d '[:space:]')
+  done
+  printf '%s\n' "$host"
 }
 
 gen_ws_origin_cert() {
@@ -628,7 +702,9 @@ ensure_sandbox() {
 
 any_protocol_installed() {
   [[ "$(state_get XRAY_INSTALLED)" == "1" ]] \
+    || [[ "$(state_get XRAY_RXH_INSTALLED)" == "1" ]] \
     || [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]] \
+    || [[ "$(state_get XRAY_XHTTP_INSTALLED)" == "1" ]] \
     || [[ "$(state_get HY2_INSTALLED)" == "1" ]] \
     || svc_exists "$XRAY_SVC" \
     || svc_exists "$HY2_SVC"
@@ -719,25 +795,49 @@ install_deps() {
 svc_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
 svc_exists() { systemctl cat "$1" &>/dev/null; }
 
+is_reality_installed() { [[ "$(state_get XRAY_INSTALLED)" == "1" ]]; }
+is_rxh_installed()     { [[ "$(state_get XRAY_RXH_INSTALLED)" == "1" ]]; }
+is_ws_installed()      { [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]]; }
+is_xhttp_installed()  { [[ "$(state_get XRAY_XHTTP_INSTALLED)" == "1" ]]; }
+is_hy2_installed()     { [[ "$(state_get HY2_INSTALLED)" == "1" ]]; }
+
+_any_xray_inbound_installed() {
+  is_reality_installed || is_rxh_installed || is_ws_installed || is_xhttp_installed
+}
+
 status_label() {
   local name="$1"
   case "$name" in
     xray)
-      if [[ "$(state_get XRAY_INSTALLED)" == "1" ]] && [[ -x "$XRAY_BIN" ]] && svc_exists "$XRAY_SVC"; then
+      if is_reality_installed && [[ -x "$XRAY_BIN" ]] && svc_exists "$XRAY_SVC"; then
+        svc_active "$XRAY_SVC" && badge_run || badge_stop
+      else
+        badge_off
+      fi
+      ;;
+    rxh)
+      if is_rxh_installed && [[ -x "$XRAY_BIN" ]] && svc_exists "$XRAY_SVC"; then
         svc_active "$XRAY_SVC" && badge_run || badge_stop
       else
         badge_off
       fi
       ;;
     ws)
-      if [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]] && [[ -x "$XRAY_BIN" ]] && svc_exists "$XRAY_SVC"; then
+      if is_ws_installed && [[ -x "$XRAY_BIN" ]] && svc_exists "$XRAY_SVC"; then
+        svc_active "$XRAY_SVC" && badge_run || badge_stop
+      else
+        badge_off
+      fi
+      ;;
+    xhttp)
+      if is_xhttp_installed && [[ -x "$XRAY_BIN" ]] && svc_exists "$XRAY_SVC"; then
         svc_active "$XRAY_SVC" && badge_run || badge_stop
       else
         badge_off
       fi
       ;;
     hy2)
-      if [[ "$(state_get HY2_INSTALLED)" == "1" ]] && [[ -x "$HY2_BIN" ]] && svc_exists "$HY2_SVC"; then
+      if is_hy2_installed && [[ -x "$HY2_BIN" ]] && svc_exists "$HY2_SVC"; then
         svc_active "$HY2_SVC" && badge_run || badge_stop
       else
         badge_off
@@ -749,10 +849,12 @@ status_label() {
 status_extra() {
   local name="$1"
   case "$name" in
-    xray) [[ "$(state_get XRAY_INSTALLED)" == "1" ]] && printf " ${C_DIM}:%s (%s)${C_RESET}" "$(state_get XRAY_PORT)" "$(state_get XRAY_SNI)" || true ;;
-    ws)   [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]] && printf " ${C_DIM}:%s%s${C_RESET}" "$(state_get XRAY_WS_PORT)" "$(state_get XRAY_WS_PATH)" || true ;;
+    xray)  is_reality_installed && printf " ${C_DIM}:%s (%s)${C_RESET}" "$(state_get XRAY_PORT)" "$(state_get XRAY_SNI)" || true ;;
+    rxh)   is_rxh_installed && printf " ${C_DIM}:%s (%s · %s)${C_RESET}" "$(state_get XRAY_RXH_PORT)" "$(state_get XRAY_RXH_SNI)" "$(state_get XRAY_RXH_MODE)" || true ;;
+    ws)    is_ws_installed && printf " ${C_DIM}:%s%s${C_RESET}" "$(state_get XRAY_WS_PORT)" "$(state_get XRAY_WS_PATH)" || true ;;
+    xhttp) is_xhttp_installed && printf " ${C_DIM}:%s%s [%s]${C_RESET}" "$(state_get XRAY_XHTTP_PORT)" "$(state_get XRAY_XHTTP_PATH)" "$(state_get XRAY_XHTTP_MODE)" || true ;;
     hy2)
-      if [[ "$(state_get HY2_INSTALLED)" == "1" ]]; then
+      if is_hy2_installed; then
         if [[ "$(state_get HY2_HOP)" == "1" ]]; then
           printf " ${C_DIM}:%s/udp hop${C_RESET}" "$(state_get HY2_PORT)"
         else
@@ -924,7 +1026,9 @@ fw_remove_all_recorded() {
     case "$proto" in
       tcp)
         fw_remove "$port" "tcp" "vps_proxy_mgr_xray" || true
+        fw_remove "$port" "tcp" "vps_proxy_mgr_rxh" || true
         fw_remove "$port" "tcp" "vps_proxy_mgr_ws" || true
+        fw_remove "$port" "tcp" "vps_proxy_mgr_xhttp" || true
         ;;
       udp) fw_remove "$port" "udp" "vps_proxy_mgr_hy2" || true ;;
       *)   fw_remove "$port" "$proto" "vps_proxy_mgr" || true ;;
@@ -936,7 +1040,7 @@ fw_remove_all_recorded() {
 }
 
 #-------------------------------------------------------------------------------
-#  SNI 校验与并发测速优选
+#  高稳定 SNI 校验、多轮复测与并发优选
 #-------------------------------------------------------------------------------
 _now_ms() {
   if date +%s%3N 2>/dev/null | grep -qE '^[0-9]+$'; then
@@ -946,11 +1050,9 @@ _now_ms() {
   fi
 }
 
-# 返回：成功输出毫秒数（如 48），失败返回非 0
-probe_sni_tls() {
-  local sni="$1"
-  local t="${SNI_PROBE_TIMEOUT}"
-  local t0 t1 out
+# 单次 TLS 1.3 握手延迟探测（毫秒）
+_single_tls_rtt_ms() {
+  local sni="$1" t="${SNI_PROBE_TIMEOUT}" t0 t1 out
   t0=$(_now_ms)
   out=$(echo | timeout "$t" openssl s_client -connect "${sni}:443" -servername "$sni" -tls1_3 2>/dev/null || true)
   if [[ -n "$out" ]] && echo "$out" | grep -qE 'Protocol\s*:\s*TLSv1\.3|New, TLSv1\.3'; then
@@ -958,25 +1060,53 @@ probe_sni_tls() {
     echo $(( t1 - t0 ))
     return 0
   fi
-  out=$(echo | timeout "$t" openssl s_client -connect "${sni}:443" -servername "$sni" 2>/dev/null || true)
-  if [[ -n "$out" ]] && echo "$out" | grep -qE 'BEGIN CERTIFICATE|Peer certificate'; then
-    t1=$(_now_ms)
-    echo $(( t1 - t0 + 150 ))
-    return 0
-  fi
   return 1
 }
 
-# 并发测速 SNI 池，选出最低延迟可用 SNI（支持自定义或强制刷新）
+# 多轮复测：必须通过全部轮次才视为稳定 SNI，返回平均 RTT（ms）
+probe_sni_tls() {
+  local sni="$1" rounds="${2:-$SNI_PROBE_ROUNDS}"
+  local r rtt sum=0 ok=0
+  for (( r=0; r<rounds; r++ )); do
+    if rtt=$(_single_tls_rtt_ms "$sni"); then
+      sum=$(( sum + rtt ))
+      ok=$(( ok + 1 ))
+    else
+      # 若第一轮 TLS 1.3 失败，允许降级检验证书可用性（仅单轮且加罚 250ms）
+      if (( ok == 0 )); then
+        local out t0 t1
+        t0=$(_now_ms)
+        out=$(echo | timeout "$SNI_PROBE_TIMEOUT" openssl s_client -connect "${sni}:443" -servername "$sni" 2>/dev/null || true)
+        if [[ -n "$out" ]] && echo "$out" | grep -qE 'BEGIN CERTIFICATE|Peer certificate'; then
+          t1=$(_now_ms)
+          echo $(( t1 - t0 + 250 ))
+          return 0
+        fi
+      fi
+      return 1
+    fi
+  done
+  (( ok > 0 )) || return 1
+  echo $(( sum / ok ))
+  return 0
+}
+
+_is_allowed_sni_candidate() {
+  local sni="$1"
+  [[ -n "$sni" ]] || return 1
+  [[ "$sni" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || return 1
+  ! [[ "$sni" =~ (microsoft|bing|azure|office|live\.com|msn\.com|localhost|127\.0\.0\.1) ]]
+}
+
 pick_sni() {
   local force_refresh="${1:-0}"
   local winner cached shuffled workdir scores_dir rtt candidate pids=() pid
 
   if [[ "$force_refresh" != "1" ]]; then
     winner=$(cache_get "good_sni" "$SNI_CACHE_TTL" 2>/dev/null || true)
-    if [[ -n "$winner" ]] && ! [[ "$winner" =~ (microsoft|bing|azure|office|live\.com|msn\.com) ]]; then
-      if probe_sni_tls "$winner" >/dev/null 2>&1; then
-        log_ok "复用已验证 SNI: ${C_GREEN}${winner}${C_RESET}"
+    if _is_allowed_sni_candidate "$winner"; then
+      if rtt=$(probe_sni_tls "$winner" 1 2>/dev/null); then
+        log_ok "复用稳定 SNI: ${C_GREEN}${winner}${C_RESET} ${C_DIM}(~${rtt}ms)${C_RESET}"
         echo "$winner"
         return 0
       fi
@@ -987,13 +1117,13 @@ pick_sni() {
   workdir=$(mktemp -d)
   scores_dir="${workdir}/scores"
   mkdir -p "$scores_dir"
-  log_info "并发测速 SNI（最多 ${SNI_PROBE_PARALLEL} 路 · 超时 ${SNI_PROBE_TIMEOUT}s，优选低延迟 TLS 1.3）..."
+  log_info "并发测速并复核稳定 SNI（${SNI_PROBE_PARALLEL} 路 · ${SNI_PROBE_ROUNDS} 轮复测 · 超时 ${SNI_PROBE_TIMEOUT}s）..."
 
   local running=0
   for candidate in "${shuffled[@]}"; do
-    [[ "$candidate" =~ (microsoft|bing|azure|office|live\.com|msn\.com) ]] && continue
+    _is_allowed_sni_candidate "$candidate" || continue
     (
-      if rtt=$(probe_sni_tls "$candidate"); then
+      if rtt=$(probe_sni_tls "$candidate" "$SNI_PROBE_ROUNDS"); then
         printf '%s %s\n' "$rtt" "$candidate" > "${scores_dir}/${candidate}" 2>/dev/null || true
       fi
     ) &
@@ -1002,17 +1132,15 @@ pick_sni() {
     if (( running >= SNI_PROBE_PARALLEL )); then
       wait -n 2>/dev/null || wait 2>/dev/null || true
       running=$((running - 1))
-      # 若已有 >=3 个低延迟候选（<250ms），提前结束剩余慢探针节省时间
-      local fast_cnt
-      fast_cnt=$(awk '$1 < 250 {c++} END{print c+0}' "${scores_dir}"/* 2>/dev/null || echo 0)
-      if (( fast_cnt >= 3 )); then
+      local stable_cnt
+      stable_cnt=$(awk '$1 < 220 {c++} END{print c+0}' "${scores_dir}"/* 2>/dev/null || echo 0)
+      if (( stable_cnt >= 3 )); then
         break
       fi
     fi
   done
 
-  # 等待进行中的探针（最多再等 SNI_PROBE_TIMEOUT + 1 秒）
-  local deadline=$(( $(date +%s) + SNI_PROBE_TIMEOUT + 1 ))
+  local deadline=$(( $(date +%s) + SNI_PROBE_TIMEOUT * SNI_PROBE_ROUNDS + 1 ))
   while (( $(date +%s) < deadline )); do
     local any_alive=0
     for pid in "${pids[@]:-}"; do
@@ -1038,19 +1166,28 @@ pick_sni() {
     best_rtt=$(awk '{print $1}' <<< "$best_line")
     winner=$(awk '{print $2}' <<< "$best_line")
     cache_set "good_sni" "$winner"
-    log_ok "优选 SNI: ${C_GREEN}${winner}${C_RESET} ${C_DIM}(握手 ~${best_rtt}ms)${C_RESET}"
+    log_ok "优选稳定 SNI: ${C_GREEN}${winner}${C_RESET} ${C_DIM}(均值 ~${best_rtt}ms)${C_RESET}"
     echo "$winner"
     return 0
   fi
 
-  log_warn "SNI 并发探测未命中，回退 www.apple.com"
+  local fb
+  for fb in "${SNI_STABLE_FALLBACKS[@]}"; do
+    if probe_sni_tls "$fb" 1 >/dev/null 2>&1; then
+      cache_set "good_sni" "$fb"
+      log_warn "并发测速未命中，启用保底稳定 SNI: ${C_GREEN}${fb}${C_RESET}"
+      echo "$fb"
+      return 0
+    fi
+  done
+
+  log_warn "SNI 探测均未命中，回退 www.apple.com"
   echo "www.apple.com"
 }
 
-# 交互选择 SNI（回车测速优选 / 输入域名自定义 / r 强制重测）
 select_sni_interactive() {
   local input custom
-  input=$(ask "伪装 SNI（回车自动并发测速优选，或输入域名，输入 r 重测）" "auto")
+  input=$(ask "伪装 SNI（回车自动优选稳定 SNI，输入 r 强制重测，或手动填域名）" "auto")
   case "${input,,}" in
     ""|"auto")
       pick_sni 0
@@ -1060,17 +1197,17 @@ select_sni_interactive() {
       ;;
     *)
       custom=$(echo "$input" | tr -d '[:space:]')
-      if [[ "$custom" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
-        log_info "校验自定义 SNI: ${custom} …"
-        if probe_sni_tls "$custom" >/dev/null 2>&1; then
-          log_ok "自定义 SNI 可用: ${custom}"
+      if _is_allowed_sni_candidate "$custom"; then
+        log_info "校验自定义 SNI 稳定性: ${custom} …"
+        if rtt=$(probe_sni_tls "$custom" 2 2>/dev/null); then
+          log_ok "自定义 SNI 稳定可用: ${custom} (~${rtt}ms)"
         else
-          log_warn "自定义 SNI ${custom} 握手未通过，仍将按你的选择写入"
+          log_warn "自定义 SNI ${custom} 复测未完全通过，仍将按你的选择写入"
         fi
         cache_set "good_sni" "$custom"
         echo "$custom"
       else
-        log_warn "域名格式无效，改用自动测速优选"
+        log_warn "域名无效或不在允许列表，改用自动优选稳定 SNI"
         pick_sni 0
       fi
       ;;
@@ -1265,7 +1402,7 @@ download_github_release() {
 }
 
 #-------------------------------------------------------------------------------
-#  Xray REALITY-Vision 安装
+#  Xray 核心与多入站配置
 #-------------------------------------------------------------------------------
 install_xray_binary() {
   if [[ -x "$XRAY_BIN" ]] && "$XRAY_BIN" version &>/dev/null; then
@@ -1316,30 +1453,15 @@ install_xray_binary() {
   log_ok "Xray 已安装 ($("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}' || echo "$ver"))"
 }
 
-gen_xray_keys() {
-  local out priv pub uuid short_id spider_x fp
+_generate_x25519_pair() {
+  local out priv pub
   out=$("$XRAY_BIN" x25519 2>/dev/null) || die "xray x25519 密钥生成失败"
   priv=$(echo "$out" | grep -iE '^(PrivateKey|Private key)\s*:' | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '[:space:]' || true)
   pub=$(echo "$out" | grep -iE '^(PublicKey|Public key|Password)\s*:' | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '[:space:]' || true)
   [[ -z "$priv" ]] && priv=$(echo "$out" | awk 'BEGIN{IGNORECASE=1} /Private/{print $NF; exit}')
   [[ -z "$pub" ]] && pub=$(echo "$out" | awk 'BEGIN{IGNORECASE=1} /Public|Password/{print $NF; exit}')
   [[ -n "$priv" && -n "$pub" ]] || die "解析 x25519 密钥失败: $out"
-
-  uuid=$(state_get "XRAY_UUID")
-  if [[ -z "$uuid" ]]; then
-    uuid=$("$XRAY_BIN" uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)
-    state_set "XRAY_UUID" "$uuid"
-  fi
-  short_id=$(rand_hex 16)
-  spider_x=$(random_spider_x)
-  fp=$(random_fingerprint)
-
-  state_set "XRAY_PRIVKEY" "$priv"
-  state_set "XRAY_PUBKEY" "$pub"
-  state_set "XRAY_SHORTID" "$short_id"
-  state_set "XRAY_SPIDERX" "$spider_x"
-  state_set "XRAY_FP" "$fp"
-  log_ok "已生成 x25519 / shortId / spiderX(${spider_x}) / fp(${fp})"
+  printf '%s\n%s\n' "$priv" "$pub"
 }
 
 ensure_xray_uuid() {
@@ -1356,15 +1478,53 @@ ensure_xray_uuid() {
   echo "$uuid"
 }
 
+gen_xray_keys() {
+  local pair priv pub short_id spider_x fp
+  mapfile -t pair < <(_generate_x25519_pair)
+  priv="${pair[0]}"
+  pub="${pair[1]}"
+  ensure_xray_uuid >/dev/null
+  short_id=$(rand_hex 16)
+  spider_x=$(random_spider_x)
+  fp=$(random_fingerprint)
+
+  state_set "XRAY_PRIVKEY" "$priv"
+  state_set "XRAY_PUBKEY" "$pub"
+  state_set "XRAY_SHORTID" "$short_id"
+  state_set "XRAY_SPIDERX" "$spider_x"
+  state_set "XRAY_FP" "$fp"
+  log_ok "已生成 REALITY-Vision 密钥与混淆参数（spiderX=${spider_x} · fp=${fp}）"
+}
+
+gen_rxh_keys() {
+  local pair priv pub short_id spider_x fp
+  mapfile -t pair < <(_generate_x25519_pair)
+  priv="${pair[0]}"
+  pub="${pair[1]}"
+  ensure_xray_uuid >/dev/null
+  short_id=$(rand_hex 16)
+  spider_x=$(random_spider_x)
+  fp=$(random_fingerprint)
+
+  state_set "XRAY_RXH_PRIVKEY" "$priv"
+  state_set "XRAY_RXH_PUBKEY" "$pub"
+  state_set "XRAY_RXH_SHORTID" "$short_id"
+  state_set "XRAY_RXH_SPIDERX" "$spider_x"
+  state_set "XRAY_RXH_FP" "$fp"
+  log_ok "已生成 XHTTP-REALITY 密钥与混淆参数（spiderX=${spider_x} · fp=${fp}）"
+}
+
 rebuild_xray_config() {
   local uuid r_port r_sni r_priv r_sid r_spider
+  local xh_r_port xh_r_sni xh_r_priv xh_r_sid xh_r_path xh_r_mode xh_r_spider
   local w_port w_path w_host
+  local x_port x_path x_host x_mode
   local inbounds="" need=0
 
   ensure_sandbox
   uuid=$(ensure_xray_uuid)
 
-  if [[ "$(state_get XRAY_INSTALLED)" == "1" ]]; then
+  if is_reality_installed; then
     r_port=$(state_get "XRAY_PORT")
     r_sni=$(state_get "XRAY_SNI")
     r_priv=$(state_get "XRAY_PRIVKEY")
@@ -1406,7 +1566,58 @@ EOF
 )
   fi
 
-  if [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]]; then
+  if is_rxh_installed; then
+    xh_r_port=$(state_get "XRAY_RXH_PORT")
+    xh_r_sni=$(state_get "XRAY_RXH_SNI")
+    xh_r_priv=$(state_get "XRAY_RXH_PRIVKEY")
+    xh_r_sid=$(state_get "XRAY_RXH_SHORTID")
+    xh_r_path=$(state_get "XRAY_RXH_PATH")
+    xh_r_mode=$(state_get "XRAY_RXH_MODE")
+    xh_r_spider=$(state_get "XRAY_RXH_SPIDERX")
+    [[ -z "$xh_r_mode" ]] && xh_r_mode="auto"
+    [[ -z "$xh_r_spider" ]] && xh_r_spider="/"
+    [[ -n "$xh_r_port" && -n "$xh_r_priv" && -n "$xh_r_path" ]] || die "XHTTP-REALITY 状态不完整，请重装"
+    need=1
+    [[ -n "$inbounds" ]] && inbounds+=","
+    inbounds+=$(cat <<EOF
+    {
+      "tag": "vless-reality-xhttp",
+      "listen": "::",
+      "port": ${xh_r_port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "${uuid}" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "${xh_r_sni}:443",
+          "xver": 0,
+          "serverNames": ["${xh_r_sni}"],
+          "privateKey": "${xh_r_priv}",
+          "shortIds": ["", "${xh_r_sid}"],
+          "spiderX": "${xh_r_spider}"
+        },
+        "xhttpSettings": {
+          "path": "${xh_r_path}",
+          "host": "${xh_r_sni}",
+          "mode": "${xh_r_mode}"
+        },
+        "sockopt": {
+          "tcpFastOpen": true,
+          "tcpNoDelay": true
+        }
+      },
+      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
+    }
+EOF
+)
+  fi
+
+  if is_ws_installed; then
     w_port=$(state_get "XRAY_WS_PORT")
     w_path=$(state_get "XRAY_WS_PATH")
     w_host=$(state_get "XRAY_WS_HOST")
@@ -1439,6 +1650,51 @@ EOF
           "headers": { "Host": "${w_host}" },
           "maxEarlyData": 2048,
           "earlyDataHeaderName": "Sec-WebSocket-Protocol"
+        },
+        "sockopt": {
+          "tcpFastOpen": true,
+          "tcpNoDelay": true
+        }
+      },
+      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
+    }
+EOF
+)
+  fi
+
+  if is_xhttp_installed; then
+    x_port=$(state_get "XRAY_XHTTP_PORT")
+    x_path=$(state_get "XRAY_XHTTP_PATH")
+    x_host=$(state_get "XRAY_XHTTP_HOST")
+    x_mode=$(state_get "XRAY_XHTTP_MODE")
+    [[ -z "$x_mode" ]] && x_mode="auto"
+    [[ -n "$x_port" && -n "$x_path" ]] || die "VLESS+XHTTP 状态不完整，请重装"
+    need=1
+    [[ -n "$inbounds" ]] && inbounds+=","
+    [[ -f "${XRAY_DIR}/ws-origin.crt" ]] || gen_ws_origin_cert "${x_host}"
+    inbounds+=$(cat <<EOF
+    {
+      "tag": "vless-xhttp",
+      "listen": "::",
+      "port": ${x_port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "${uuid}" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [{
+            "certificateFile": "${XRAY_DIR}/ws-origin.crt",
+            "keyFile": "${XRAY_DIR}/ws-origin.key"
+          }]
+        },
+        "xhttpSettings": {
+          "path": "${x_path}",
+          "host": "${x_host}",
+          "mode": "${x_mode}"
         },
         "sockopt": {
           "tcpFastOpen": true,
@@ -1492,7 +1748,7 @@ EOF
 write_xray_systemd() {
   cat > "/etc/systemd/system/${XRAY_SVC}" <<EOF
 [Unit]
-Description=VPS Proxy Manager - Xray (REALITY / VLESS-WS)
+Description=VPS Proxy Manager - Xray (REALITY / XHTTP-REALITY / VLESS-WS / VLESS-XHTTP)
 Documentation=https://github.com/XTLS/Xray-core
 After=network-online.target
 Wants=network-online.target
@@ -1524,7 +1780,7 @@ EOF
       || "$XRAY_BIN" -test -config "${XRAY_DIR}/config.json" >/dev/null 2>&1; then
       log_ok "Xray 配置语法校验通过"
     else
-      log_warn "配置预检未通过，仍将尝试启动服务"
+      log_warn "配置预检未通过（若核心版本较旧不支持 xhttp，请升级 Xray-core），仍将尝试启动服务"
     fi
   fi
   systemctl daemon-reload
@@ -1625,18 +1881,36 @@ uninstall_tg_accel() {
   fi
 }
 
+_finalize_xray_uninstall_or_reload() {
+  if _any_xray_inbound_installed; then
+    rebuild_xray_config
+    systemctl restart "$XRAY_SVC" 2>/dev/null || write_xray_systemd
+  else
+    if svc_exists "$XRAY_SVC"; then
+      systemctl stop "$XRAY_SVC" 2>/dev/null || true
+      systemctl disable "$XRAY_SVC" 2>/dev/null || true
+      rm -f "/etc/systemd/system/${XRAY_SVC}"
+      systemctl daemon-reload 2>/dev/null || true
+    fi
+    rm -f "$XRAY_BIN"
+    rm -rf "$XRAY_DIR"
+    state_set "XRAY_UUID" ""
+  fi
+  cleanup_tg_if_idle
+}
+
 #-------------------------------------------------------------------------------
-#  REALITY 安装与卸载
+#  REALITY-Vision 安装与卸载
 #-------------------------------------------------------------------------------
 install_reality() {
   local t0 port sni
   t0=$(date +%s)
   ui_section "安装 REALITY-Vision"
-  log_info "协议: VLESS + TCP + REALITY + Vision · 随机高位端口 + SNI 测速优选"
+  log_info "协议: VLESS + TCP + REALITY + Vision · 随机高位端口 + 稳定 SNI 优选"
   ensure_sandbox
   install_deps
 
-  if [[ "$(state_get XRAY_INSTALLED)" == "1" ]]; then
+  if is_reality_installed; then
     log_warn "已安装 REALITY"
     confirm "覆盖重装？" || return 0
     local oldp
@@ -1676,36 +1950,83 @@ uninstall_reality() {
   state_set "XRAY_SPIDERX" ""
   state_set "XRAY_FP" ""
   state_set "XRAY_SNI" ""
-  if [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]]; then
-    rebuild_xray_config
-    systemctl restart "$XRAY_SVC" 2>/dev/null || write_xray_systemd
-  else
-    if svc_exists "$XRAY_SVC"; then
-      systemctl stop "$XRAY_SVC" 2>/dev/null || true
-      systemctl disable "$XRAY_SVC" 2>/dev/null || true
-      rm -f "/etc/systemd/system/${XRAY_SVC}"
-      systemctl daemon-reload 2>/dev/null || true
-    fi
-    rm -f "$XRAY_BIN"
-    rm -rf "$XRAY_DIR"
-    state_set "XRAY_UUID" ""
-  fi
-  cleanup_tg_if_idle
+  _finalize_xray_uninstall_or_reload
   log_ok "Xray REALITY 已卸载"
+}
+
+#-------------------------------------------------------------------------------
+#  VLESS + XHTTP + REALITY（无域名直连）安装与卸载
+#-------------------------------------------------------------------------------
+install_reality_xhttp() {
+  local t0 port sni path mode
+  t0=$(date +%s)
+  ui_section "安装 VLESS + XHTTP + REALITY（免域名直连）"
+  log_info "协议: VLESS + XHTTP + REALITY · 稳定 SNI 优选 · 无需域名/CDN"
+  ensure_sandbox
+  install_deps
+
+  if is_rxh_installed; then
+    log_warn "已安装 XHTTP-REALITY"
+    confirm "覆盖重装？" || return 0
+    local oldp
+    oldp=$(state_get "XRAY_RXH_PORT")
+    [[ -n "$oldp" ]] && fw_remove "$oldp" "tcp" "vps_proxy_mgr_rxh" || true
+    state_set "XRAY_RXH_INSTALLED" "0"
+  fi
+
+  port=$(pick_port "tcp" "XHTTP-REALITY")
+  sni=$(select_sni_interactive)
+  path=$(pick_xhttp_path)
+  mode=$(pick_xhttp_mode)
+
+  [[ -x "$XRAY_BIN" ]] || install_xray_binary
+  gen_rxh_keys
+  state_set "XRAY_RXH_PORT" "$port"
+  state_set "XRAY_RXH_SNI" "$sni"
+  state_set "XRAY_RXH_PATH" "$path"
+  state_set "XRAY_RXH_MODE" "$mode"
+  state_set "XRAY_RXH_INSTALLED" "1"
+  rebuild_xray_config
+  fw_allow "$port" "tcp" "vps_proxy_mgr_rxh"
+  ensure_tg_accel
+  write_xray_systemd
+
+  echo
+  log_ok "XHTTP-REALITY 完成 · 端口 ${C_GREEN}${port}${C_RESET} · SNI ${C_GREEN}${sni}${C_RESET} · 耗时 $(( $(date +%s) - t0 ))s"
+  show_reality_xhttp_link
+}
+
+uninstall_reality_xhttp() {
+  log_step "卸载 XHTTP-REALITY"
+  local port
+  port=$(state_get "XRAY_RXH_PORT")
+  [[ -n "$port" ]] && fw_remove "$port" "tcp" "vps_proxy_mgr_rxh" || true
+  state_set "XRAY_RXH_INSTALLED" "0"
+  state_set "XRAY_RXH_PORT" ""
+  state_set "XRAY_RXH_SNI" ""
+  state_set "XRAY_RXH_PRIVKEY" ""
+  state_set "XRAY_RXH_PUBKEY" ""
+  state_set "XRAY_RXH_SHORTID" ""
+  state_set "XRAY_RXH_SPIDERX" ""
+  state_set "XRAY_RXH_FP" ""
+  state_set "XRAY_RXH_PATH" ""
+  state_set "XRAY_RXH_MODE" ""
+  _finalize_xray_uninstall_or_reload
+  log_ok "XHTTP-REALITY 已卸载"
 }
 
 #-------------------------------------------------------------------------------
 #  VLESS + WS + CF 安装与卸载
 #-------------------------------------------------------------------------------
 install_vless_ws() {
-  local t0 port path host uuid def_host ip4 ip6 last_host
+  local t0 port path host uuid
   t0=$(date +%s)
   ui_section "安装 VLESS + WebSocket（CF · 仅 Full）"
   log_info "源站 HTTPS 自签 · CF SSL 必须 Full · 支持 0-RTT EarlyData · 端口 ∈ ${CF_HTTPS_ORIGIN_PORTS[*]}"
   ensure_sandbox
   install_deps
 
-  if [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]]; then
+  if is_ws_installed; then
     log_warn "已安装 VLESS+WS"
     confirm "覆盖重装？" || return 0
     local oldp
@@ -1714,29 +2035,9 @@ install_vless_ws() {
     state_set "XRAY_WS_INSTALLED" "0"
   fi
 
-  port=$(pick_cf_origin_port)
+  port=$(pick_cf_origin_port "WS 源站")
   path=$(pick_ws_path)
-
-  ip4=$(get_public_ipv4 2>/dev/null || true)
-  ip6=$(get_public_ipv6 2>/dev/null || true)
-  last_host=$(state_get "XRAY_WS_HOST")
-  def_host=""
-  if [[ -n "$last_host" ]] && ! is_ipv4 "$last_host" && ! is_ipv6 "$last_host"; then
-    def_host="$last_host"
-  fi
-  [[ -n "$ip4" ]] && log_tip "CF DNS A → ${ip4}"
-  [[ -n "$ip6" ]] && log_tip "CF DNS AAAA → ${ip6}"
-  if [[ -n "$def_host" ]]; then
-    host=$(ask "域名 Host/SNI（勿填 IP）" "$def_host")
-  else
-    host=$(ask "域名 Host/SNI（如 yx.example.com）" "")
-  fi
-  host=$(echo "$host" | tr -d '[:space:]')
-  while [[ -z "$host" ]] || is_ipv4 "$host" || is_ipv6 "$host"; do
-    log_warn "请填写 Cloudflare 橙云域名（不是 IP）"
-    host=$(ask "域名 Host/SNI" "")
-    host=$(echo "$host" | tr -d '[:space:]')
-  done
+  host=$(prompt_cf_domain "XRAY_WS_HOST" "WS 域名 Host/SNI")
 
   [[ -x "$XRAY_BIN" ]] || install_xray_binary
   gen_ws_origin_cert "$host"
@@ -1770,23 +2071,75 @@ uninstall_vless_ws() {
   state_set "XRAY_WS_PATH" ""
   state_set "XRAY_WS_HOST" ""
   state_set "XRAY_WS_CF_MODE" ""
-  rm -f "${XRAY_DIR}/ws-origin.crt" "${XRAY_DIR}/ws-origin.key" 2>/dev/null || true
-  if [[ "$(state_get XRAY_INSTALLED)" == "1" ]]; then
-    rebuild_xray_config
-    systemctl restart "$XRAY_SVC" 2>/dev/null || write_xray_systemd
-  else
-    if svc_exists "$XRAY_SVC"; then
-      systemctl stop "$XRAY_SVC" 2>/dev/null || true
-      systemctl disable "$XRAY_SVC" 2>/dev/null || true
-      rm -f "/etc/systemd/system/${XRAY_SVC}"
-      systemctl daemon-reload 2>/dev/null || true
-    fi
-    rm -f "$XRAY_BIN"
-    rm -rf "$XRAY_DIR"
-    state_set "XRAY_UUID" ""
+  if ! is_xhttp_installed; then
+    rm -f "${XRAY_DIR}/ws-origin.crt" "${XRAY_DIR}/ws-origin.key" 2>/dev/null || true
   fi
-  cleanup_tg_if_idle
+  _finalize_xray_uninstall_or_reload
   log_ok "VLESS+WS 已卸载"
+}
+
+#-------------------------------------------------------------------------------
+#  VLESS + XHTTP + CF 安装与卸载
+#-------------------------------------------------------------------------------
+install_vless_xhttp() {
+  local t0 port path host mode uuid
+  t0=$(date +%s)
+  ui_section "安装 VLESS + XHTTP（CF · 仅 Full）"
+  log_info "源站 HTTPS 自签 · CF SSL 必须 Full · 抗特征增强 · 需新版 Xray 内核客户端"
+  ensure_sandbox
+  install_deps
+
+  if is_xhttp_installed; then
+    log_warn "已安装 VLESS+XHTTP"
+    confirm "覆盖重装？" || return 0
+    local oldp
+    oldp=$(state_get "XRAY_XHTTP_PORT")
+    [[ -n "$oldp" ]] && fw_remove "$oldp" "tcp" "vps_proxy_mgr_xhttp" || true
+    state_set "XRAY_XHTTP_INSTALLED" "0"
+  fi
+
+  port=$(pick_cf_origin_port "XHTTP 源站")
+  path=$(pick_xhttp_path)
+  mode=$(pick_xhttp_mode)
+  host=$(prompt_cf_domain "XRAY_XHTTP_HOST" "XHTTP 域名 Host/SNI")
+
+  [[ -x "$XRAY_BIN" ]] || install_xray_binary
+  gen_ws_origin_cert "$host"
+  uuid=$(ensure_xray_uuid)
+  state_set "XRAY_XHTTP_PORT" "$port"
+  state_set "XRAY_XHTTP_PATH" "$path"
+  state_set "XRAY_XHTTP_HOST" "$host"
+  state_set "XRAY_XHTTP_MODE" "$mode"
+  state_set "XRAY_XHTTP_INSTALLED" "1"
+  rebuild_xray_config
+  fw_allow "$port" "tcp" "vps_proxy_mgr_xhttp"
+  ensure_tg_accel
+  write_xray_systemd
+
+  echo
+  log_ok "VLESS+XHTTP 完成 · :${port}${path} (${mode}) · ${host} · 耗时 $(( $(date +%s) - t0 ))s"
+  log_tip "CF: 橙云 + SSL=Full + 放行 TCP ${port}（含 IPv6）；客户端须支持 XHTTP 传输"
+  if [[ "$port" != "443" ]]; then
+    log_tip "客户端端口填 ${port}（与源站相同）。填 443 会 521，除非建 Origin Rule→${port}"
+  fi
+  show_xhttp_link
+}
+
+uninstall_vless_xhttp() {
+  log_step "卸载 VLESS+XHTTP"
+  local port
+  port=$(state_get "XRAY_XHTTP_PORT")
+  [[ -n "$port" ]] && fw_remove "$port" "tcp" "vps_proxy_mgr_xhttp" || true
+  state_set "XRAY_XHTTP_INSTALLED" "0"
+  state_set "XRAY_XHTTP_PORT" ""
+  state_set "XRAY_XHTTP_PATH" ""
+  state_set "XRAY_XHTTP_HOST" ""
+  state_set "XRAY_XHTTP_MODE" ""
+  if ! is_ws_installed; then
+    rm -f "${XRAY_DIR}/ws-origin.crt" "${XRAY_DIR}/ws-origin.key" 2>/dev/null || true
+  fi
+  _finalize_xray_uninstall_or_reload
+  log_ok "VLESS+XHTTP 已卸载"
 }
 
 #-------------------------------------------------------------------------------
@@ -2132,7 +2485,7 @@ install_hysteria2() {
   ensure_sandbox
   install_deps
 
-  if [[ "$(state_get HY2_INSTALLED)" == "1" ]] || svc_exists "$HY2_SVC"; then
+  if is_hy2_installed || svc_exists "$HY2_SVC"; then
     log_warn "已安装 Hysteria2"
     confirm "覆盖重装？" || return 0
     uninstall_hysteria2 || true
@@ -2229,7 +2582,7 @@ uninstall_hysteria2() {
 }
 
 #-------------------------------------------------------------------------------
-#  Telegram 分流参考资料（静默随协议生成）
+#  Telegram 分流参考资料
 #-------------------------------------------------------------------------------
 write_tg_cidr_hint() {
   local f="${OPT_DIR}/telegram_cidrs.txt"
@@ -2243,33 +2596,9 @@ Telegram 加速资料（随协议静默生成）
 ====================================
 1. 已应用 BBR + fq 与 UDP/QUIC 缓冲区优化（${SYSCTL_FILE}）。
 2. 客户端建议将 telegram.org / t.me / td.telegram.org / telegra.ph 及 ${f} 网段走代理。
-3. VLESS+WS + Cloudflare 客户端端口必须与源站端口一致，Host/SNI 填域名。
+3. VLESS+WS / XHTTP + Cloudflare 客户端端口必须与源站端口一致，Host/SNI 填域名。
 4. 全部协议卸载后，上述文件与 sysctl 片段会自动清理。
 EOF
-}
-
-uninstall_all() {
-  log_step "彻底清理所有协议与脚本文件"
-  confirm "确认删除全部协议、配置、链接文件与沙盒？" || { log_info "已取消"; return 0; }
-  uninstall_reality 2>/dev/null || true
-  uninstall_vless_ws 2>/dev/null || true
-  uninstall_hysteria2 2>/dev/null || true
-  purge_all_script_artifacts
-  echo
-  local dirty=0 p
-  for p in "$XRAY_BIN" "$HY2_BIN" "$SANDBOX_ROOT" "$SYSCTL_FILE" \
-           "/etc/systemd/system/${XRAY_SVC}" "/etc/systemd/system/${HY2_SVC}" \
-           "$SHARE_DIR" "$SHARE_LINKS"; do
-    if [[ -e "$p" ]]; then
-      log_warn "仍存在: $p"
-      dirty=1
-    fi
-  done
-  if [[ $dirty -eq 0 ]]; then
-    log_ok "自检通过：脚本残留已清空"
-  else
-    log_warn "请手动检查残留路径"
-  fi
 }
 
 #-------------------------------------------------------------------------------
@@ -2314,6 +2643,32 @@ build_vless_link() {
   fi
   name=$(urlencode "$tag")
   echo "vless://${uuid}@${host}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=${fp}&pbk=${pub}&sid=${short_id}&type=tcp#${name}"
+}
+
+build_reality_xhttp_link() {
+  local ip host uuid port pub sni short_id fp path mode enc_path enc_mode name tag
+  ip="${1:-}"
+  [[ -z "$ip" ]] && ip=$(get_public_ip)
+  host=$(format_host_for_uri "$ip")
+  uuid=$(state_get "XRAY_UUID")
+  port=$(state_get "XRAY_RXH_PORT")
+  pub=$(state_get "XRAY_RXH_PUBKEY")
+  sni=$(state_get "XRAY_RXH_SNI")
+  short_id=$(state_get "XRAY_RXH_SHORTID")
+  fp=$(state_get "XRAY_RXH_FP")
+  path=$(state_get "XRAY_RXH_PATH")
+  mode=$(state_get "XRAY_RXH_MODE")
+  [[ -z "$fp" ]] && fp="chrome"
+  [[ -z "$mode" ]] && mode="auto"
+  enc_path=$(urlencode "$path")
+  enc_mode=$(urlencode "$mode")
+  if is_ipv6 "$ip"; then
+    tag="XHTTP-REALITY-IPv6-${sni}"
+  else
+    tag="XHTTP-REALITY-IPv4-${sni}"
+  fi
+  name=$(urlencode "$tag")
+  echo "vless://${uuid}@${host}:${port}?encryption=none&security=reality&sni=${sni}&fp=${fp}&pbk=${pub}&sid=${short_id}&type=xhttp&path=${enc_path}&mode=${enc_mode}#${name}"
 }
 
 build_hy2_link() {
@@ -2369,6 +2724,34 @@ build_ws_link() {
   fi
 }
 
+build_xhttp_link() {
+  local addr host_hdr path mode port uuid name enc_path enc_host enc_mode h req_mode
+  addr="${1:-}"
+  req_mode="${2:-cf}"
+  host_hdr=$(state_get "XRAY_XHTTP_HOST")
+  path=$(state_get "XRAY_XHTTP_PATH")
+  mode=$(state_get "XRAY_XHTTP_MODE")
+  port=$(state_get "XRAY_XHTTP_PORT")
+  uuid=$(state_get "XRAY_UUID")
+  [[ -z "$mode" ]] && mode="auto"
+  [[ -z "$addr" ]] && addr="$host_hdr"
+  [[ -n "$host_hdr" && -n "$path" && -n "$uuid" ]] || die "VLESS+XHTTP 状态不完整，无法生成链接"
+  if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ || "$port" -lt 1 || "$port" -gt 65535 ]]; then
+    die "XRAY_XHTTP_PORT 无效（${port:-空}），请重装 VLESS+XHTTP 或检查 state.env"
+  fi
+  enc_path=$(urlencode "$path")
+  enc_host=$(urlencode "$host_hdr")
+  enc_mode=$(urlencode "$mode")
+  h=$(format_host_for_uri "$addr")
+  if [[ "$req_mode" == "direct" ]]; then
+    name=$(urlencode "VLESS-XHTTP-direct")
+    echo "vless://${uuid}@${h}:${port}?encryption=none&security=tls&type=xhttp&host=${enc_host}&path=${enc_path}&mode=${enc_mode}&sni=${enc_host}&fp=chrome&allowInsecure=1#${name}"
+  else
+    name=$(urlencode "VLESS-XHTTP-CF")
+    echo "vless://${uuid}@${h}:${port}?encryption=none&security=tls&type=xhttp&host=${enc_host}&path=${enc_path}&mode=${enc_mode}&sni=${enc_host}&fp=chrome#${name}"
+  fi
+}
+
 print_qr() {
   local content="$1" title="${2:-QR}"
   if command -v qrencode &>/dev/null; then
@@ -2380,7 +2763,7 @@ print_qr() {
 }
 
 show_xray_link() {
-  [[ "$(state_get XRAY_INSTALLED)" == "1" ]] || return 0
+  is_reality_installed || return 0
   local ip6 ip4 link_primary link_v4
   ip6=$(get_public_ipv6 2>/dev/null || true)
   ip4=$(get_public_ipv4 2>/dev/null || true)
@@ -2405,8 +2788,35 @@ show_xray_link() {
   fi
 }
 
+show_reality_xhttp_link() {
+  is_rxh_installed || return 0
+  local ip6 ip4 link_primary link_v4
+  ip6=$(get_public_ipv6 2>/dev/null || true)
+  ip4=$(get_public_ipv4 2>/dev/null || true)
+  if is_ipv6 "$ip6"; then
+    link_primary=$(build_reality_xhttp_link "$ip6")
+  else
+    link_primary=$(build_reality_xhttp_link "${ip4:-$(get_public_ip)}")
+  fi
+  ui_section "VLESS + XHTTP + REALITY（免域名）"
+  print_address_summary
+  emit_line "端口" "${C_GREEN}$(state_get XRAY_RXH_PORT)${C_RESET} ${C_DIM}(type=xhttp · mode=$(state_get XRAY_RXH_MODE))${C_RESET}"
+  emit_line "UUID" "$(state_get XRAY_UUID)"
+  emit_line "稳定 SNI" "${C_GREEN}$(state_get XRAY_RXH_SNI)${C_RESET}"
+  emit_line "路径 Path" "$(state_get XRAY_RXH_PATH)"
+  emit_line "指纹/路径" "fp=$(state_get XRAY_RXH_FP) · spiderX=$(state_get XRAY_RXH_SPIDERX)"
+  emit_line "公钥 PBK" "$(state_get XRAY_RXH_PUBKEY)"
+  emit_line "短ID SID" "$(state_get XRAY_RXH_SHORTID)"
+  hr
+  emit_link_block "XHTTP-REALITY 导入链接" "$link_primary"
+  if is_ipv6 "$ip6" && is_ipv4 "$ip4"; then
+    link_v4=$(build_reality_xhttp_link "$ip4")
+    emit_link_block "XHTTP-REALITY IPv4 备用" "$link_v4"
+  fi
+}
+
 show_hy2_link() {
-  [[ "$(state_get HY2_INSTALLED)" == "1" ]] || return 0
+  is_hy2_installed || return 0
   local ip6 ip4 link_primary link_v4
   ip6=$(get_public_ipv6 2>/dev/null || true)
   ip4=$(get_public_ipv4 2>/dev/null || true)
@@ -2442,7 +2852,7 @@ show_hy2_link() {
 }
 
 show_ws_link() {
-  [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]] || return 0
+  is_ws_installed || return 0
   local host path port uuid link_cf link_direct ip4 tip4 tip6
   host=$(state_get "XRAY_WS_HOST")
   path=$(state_get "XRAY_WS_PATH")
@@ -2469,10 +2879,43 @@ show_ws_link() {
   emit_link_block "VLESS-WS-direct(调试)" "$link_direct"
 }
 
+show_xhttp_link() {
+  is_xhttp_installed || return 0
+  local host path mode port uuid link_cf link_direct ip4 tip4 tip6
+  host=$(state_get "XRAY_XHTTP_HOST")
+  path=$(state_get "XRAY_XHTTP_PATH")
+  mode=$(state_get "XRAY_XHTTP_MODE")
+  port=$(state_get "XRAY_XHTTP_PORT")
+  uuid=$(state_get "XRAY_UUID")
+  [[ -z "$mode" ]] && mode="auto"
+  ip4=$(get_public_ipv4 2>/dev/null || true)
+  link_cf=$(build_xhttp_link "$host")
+  link_direct=$(build_xhttp_link "${ip4:-$host}" "direct")
+  ui_section "VLESS + XHTTP (CF Full)"
+  tip4=$(get_public_ipv4 2>/dev/null || true)
+  tip6=$(get_public_ipv6 2>/dev/null || true)
+  emit_line "UUID" "$uuid"
+  emit_line "源站监听" "https :${port}${path} (mode=${mode})"
+  emit_line "链接端口" "${C_GREEN}${port}${C_RESET}（与源站端口一致）"
+  emit_line "Host/SNI" "$host"
+  emit_line "客户端要求" "需支持 XHTTP 的新版 Xray 内核客户端"
+  emit_line "CF 策略" "橙云 + SSL=Full + 放行 ${port}/tcp"
+  if [[ "$port" != "443" ]]; then
+    emit_line "端口提示" "当前端口=${port} 非 443；客户端改 443 会 521（除非 Origin Rule→${port}）"
+  fi
+  [[ -n "$tip4" ]] && emit_line "DNS A" "$tip4"
+  [[ -n "$tip6" ]] && emit_line "DNS AAAA" "$tip6"
+  hr
+  emit_link_block "VLESS-XHTTP-CF" "$link_cf"
+  emit_link_block "VLESS-XHTTP-direct(调试)" "$link_direct"
+}
+
 show_all_links() {
   local any=0
   is_reality_installed && any=1
+  is_rxh_installed && any=1
   is_ws_installed && any=1
+  is_xhttp_installed && any=1
   is_hy2_installed && any=1
   if [[ $any -eq 0 ]]; then
     ui_section "节点链接"
@@ -2481,7 +2924,9 @@ show_all_links() {
   fi
   share_write_header
   show_xray_link
+  show_reality_xhttp_link
   show_ws_link
+  show_xhttp_link
   show_hy2_link
   share_flush_notice
 }
@@ -2503,32 +2948,38 @@ run_diagnose() {
   if is_reality_installed; then
     local rs
     rs=$(state_get XRAY_SNI)
-    if probe_sni_tls "$rs" >/dev/null 2>&1; then
+    if probe_sni_tls "$rs" 1 >/dev/null 2>&1; then
       log_ok "REALITY SNI (${rs}) TLS 握手正常"
     else
-      log_warn "REALITY SNI (${rs}) 当前握手异常，建议在重装时刷新 SNI"
+      log_warn "REALITY SNI (${rs}) 当前握手异常，建议重装时刷新 SNI"
+    fi
+  fi
+  if is_rxh_installed; then
+    local rxhs
+    rxhs=$(state_get XRAY_RXH_SNI)
+    if probe_sni_tls "$rxhs" 1 >/dev/null 2>&1; then
+      log_ok "XHTTP-REALITY SNI (${rxhs}) TLS 握手正常 · mode=$(state_get XRAY_RXH_MODE)"
+    else
+      log_warn "XHTTP-REALITY SNI (${rxhs}) 当前握手异常，建议重装时刷新 SNI"
     fi
   fi
   if is_ws_installed; then
-    local wp code
+    local wp
     wp=$(state_get XRAY_WS_PORT)
     if _is_cf_https_port "$wp"; then
       log_ok "WS :${wp} 属于 CF HTTPS 回源端口列表"
     else
       log_err "WS :${wp} 不在 CF HTTPS 列表"
     fi
-    code=$(curl -skS -o /dev/null -w '%{http_code}' --connect-timeout 2 \
-      -H "Connection: Upgrade" -H "Upgrade: websocket" \
-      -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
-      -H "Sec-WebSocket-Protocol: binary" \
-      -H "Host: $(state_get XRAY_WS_HOST)" \
-      "https://127.0.0.1:${wp}$(state_get XRAY_WS_PATH)" 2>/dev/null || echo "000")
-    if [[ "$code" == "101" ]]; then
-      log_ok "本机 WS 握手响应 101"
-    elif [[ "$code" == "400" || "$code" == "000" ]]; then
-      log_tip "本机探测 ${code}（端口已监听即可；以 CF Full 实际连接为准）"
+  fi
+  if is_xhttp_installed; then
+    local xp xm
+    xp=$(state_get XRAY_XHTTP_PORT)
+    xm=$(state_get XRAY_XHTTP_MODE)
+    if _is_cf_https_port "$xp"; then
+      log_ok "XHTTP :${xp} (mode=${xm:-auto}) 属于 CF HTTPS 回源端口列表"
     else
-      log_warn "本机 WS HTTP ${code}"
+      log_err "XHTTP :${xp} 不在 CF HTTPS 列表"
     fi
   fi
   is_hy2_installed && log_ok "Hy2 :$(state_get HY2_PORT)/udp · hop=$(state_get HY2_HOP) · obfs=$( [[ -n "$(state_get HY2_OBFS)" ]] && echo on || echo off )"
@@ -2576,10 +3027,6 @@ service_menu() {
 #-------------------------------------------------------------------------------
 #  协议状态与多选菜单
 #-------------------------------------------------------------------------------
-is_reality_installed() { [[ "$(state_get XRAY_INSTALLED)" == "1" ]]; }
-is_ws_installed()      { [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]]; }
-is_hy2_installed()     { [[ "$(state_get HY2_INSTALLED)" == "1" ]]; }
-
 parse_multi_choice() {
   local raw="$1" allow="$2"
   local out=() seen="|" i d
@@ -2609,15 +3056,17 @@ parse_multi_choice() {
 menu_install() {
   local raw picks p t0 names=""
   ui_section "安装协议（可多选）"
-  printf "  ${C_WHITE}[1]${C_RESET} REALITY-Vision   %b%b\n" "$(status_label xray)" "$(status_extra xray)"
-  printf "  ${C_WHITE}[2]${C_RESET} Hysteria 2       %b%b\n" "$(status_label hy2)" "$(status_extra hy2)"
-  printf "  ${C_WHITE}[3]${C_RESET} VLESS-WS (CF)    %b%b\n" "$(status_label ws)" "$(status_extra ws)"
-  echo -e "  ${C_DIM}输入如 1 / 13 / a 全选 / 0 返回${C_RESET}"
+  printf "  ${C_WHITE}[1]${C_RESET} REALITY-Vision      %b%b\n" "$(status_label xray)" "$(status_extra xray)"
+  printf "  ${C_WHITE}[2]${C_RESET} Hysteria 2          %b%b\n" "$(status_label hy2)" "$(status_extra hy2)"
+  printf "  ${C_WHITE}[3]${C_RESET} VLESS-WS (CF)       %b%b\n" "$(status_label ws)" "$(status_extra ws)"
+  printf "  ${C_WHITE}[4]${C_RESET} VLESS-XHTTP (CF)    %b%b\n" "$(status_label xhttp)" "$(status_extra xhttp)"
+  printf "  ${C_WHITE}[5]${C_RESET} XHTTP-REALITY(直连) %b%b\n" "$(status_label rxh)" "$(status_extra rxh)"
+  echo -e "  ${C_DIM}输入如 1 / 15 / a 全选 / 0 返回${C_RESET}"
   echo
   raw=$(ask "选择要安装的编号" "")
   [[ -z "$raw" || "$raw" == "0" ]] && { log_info "已取消"; return 0; }
-  if ! picks=$(parse_multi_choice "$raw" "123"); then
-    log_warn "输入 1/2/3，多选如 13 或 a"
+  if ! picks=$(parse_multi_choice "$raw" "12345"); then
+    log_warn "输入 1–5，多选如 15 或 a"
     return 0
   fi
   for p in $picks; do
@@ -2625,6 +3074,8 @@ menu_install() {
       1) names+="REALITY " ;;
       2) names+="Hy2 " ;;
       3) names+="VLESS-WS " ;;
+      4) names+="VLESS-XHTTP " ;;
+      5) names+="XHTTP-REALITY " ;;
     esac
   done
   log_ok "即将安装: ${names}"
@@ -2635,6 +3086,8 @@ menu_install() {
       1) install_reality ;;
       2) install_hysteria2 ;;
       3) install_vless_ws ;;
+      4) install_vless_xhttp ;;
+      5) install_reality_xhttp ;;
     esac
   done
   echo
@@ -2647,15 +3100,23 @@ menu_uninstall() {
   ui_section "卸载协议"
   if is_reality_installed; then
     i=$((i + 1)); ids+=("reality"); labels+=("REALITY"); allow+="$i"
-    printf "  ${C_WHITE}[%d]${C_RESET} REALITY-Vision   %b\n" "$i" "$(status_label xray)"
+    printf "  ${C_WHITE}[%d]${C_RESET} REALITY-Vision      %b\n" "$i" "$(status_label xray)"
+  fi
+  if is_rxh_installed; then
+    i=$((i + 1)); ids+=("rxh"); labels+=("XHTTP-REALITY"); allow+="$i"
+    printf "  ${C_WHITE}[%d]${C_RESET} XHTTP-REALITY(直连) %b\n" "$i" "$(status_label rxh)"
   fi
   if is_hy2_installed; then
     i=$((i + 1)); ids+=("hy2"); labels+=("Hy2"); allow+="$i"
-    printf "  ${C_WHITE}[%d]${C_RESET} Hysteria 2       %b\n" "$i" "$(status_label hy2)"
+    printf "  ${C_WHITE}[%d]${C_RESET} Hysteria 2          %b\n" "$i" "$(status_label hy2)"
   fi
   if is_ws_installed; then
     i=$((i + 1)); ids+=("ws"); labels+=("VLESS-WS"); allow+="$i"
-    printf "  ${C_WHITE}[%d]${C_RESET} VLESS-WS (CF)    %b\n" "$i" "$(status_label ws)"
+    printf "  ${C_WHITE}[%d]${C_RESET} VLESS-WS (CF)       %b\n" "$i" "$(status_label ws)"
+  fi
+  if is_xhttp_installed; then
+    i=$((i + 1)); ids+=("xhttp"); labels+=("VLESS-XHTTP"); allow+="$i"
+    printf "  ${C_WHITE}[%d]${C_RESET} VLESS-XHTTP (CF)    %b\n" "$i" "$(status_label xhttp)"
   fi
   if [[ $i -eq 0 ]]; then
     echo
@@ -2680,8 +3141,10 @@ menu_uninstall() {
     idx=$((p - 1))
     case "${ids[idx]}" in
       reality) uninstall_reality || true ;;
+      rxh)     uninstall_reality_xhttp || true ;;
       hy2)     uninstall_hysteria2 || true ;;
       ws)      uninstall_vless_ws || true ;;
+      xhttp)   uninstall_vless_xhttp || true ;;
     esac
   done
   if ! any_protocol_installed; then
@@ -2702,9 +3165,11 @@ print_banner() {
   echo -e "  ${C_CYAN}╔════════════════════════════════════════╗${C_RESET}"
   echo -e "  ${C_CYAN}║${C_RESET}  ${C_BOLD}Proxy Manager${C_RESET} ${C_DIM}v${SCRIPT_VERSION}${C_RESET}   ${C_DIM}Debian 11/12/13${C_RESET}   ${C_CYAN}║${C_RESET}"
   echo -e "  ${C_CYAN}╚════════════════════════════════════════╝${C_RESET}"
-  printf "  ${C_DIM}REALITY  ${C_RESET} %b%b\n" "$(status_label xray)" "$(status_extra xray)"
-  printf "  ${C_DIM}VLESS-WS ${C_RESET} %b%b\n" "$(status_label ws)" "$(status_extra ws)"
-  printf "  ${C_DIM}Hy2      ${C_RESET} %b%b\n" "$(status_label hy2)" "$(status_extra hy2)"
+  printf "  ${C_DIM}REALITY       ${C_RESET} %b%b\n" "$(status_label xray)" "$(status_extra xray)"
+  printf "  ${C_DIM}XHTTP-REALITY ${C_RESET} %b%b\n" "$(status_label rxh)" "$(status_extra rxh)"
+  printf "  ${C_DIM}VLESS-WS      ${C_RESET} %b%b\n" "$(status_label ws)" "$(status_extra ws)"
+  printf "  ${C_DIM}VLESS-XHTTP   ${C_RESET} %b%b\n" "$(status_label xhttp)" "$(status_extra xhttp)"
+  printf "  ${C_DIM}Hy2           ${C_RESET} %b%b\n" "$(status_label hy2)" "$(status_extra hy2)"
   hr
   echo -e "  ${C_WHITE}[1]${C_RESET} 安装协议   ${C_WHITE}[2]${C_RESET} 卸载协议   ${C_WHITE}[3]${C_RESET} 查看节点"
   echo -e "  ${C_WHITE}[4]${C_RESET} 服务管理   ${C_WHITE}[5]${C_RESET} 连通诊断   ${C_WHITE}[0]${C_RESET} 退出"
@@ -2753,11 +3218,13 @@ EOF
 }
 
 print_status_once() {
-  echo "REALITY  : $(status_label xray | sed 's/\x1b\[[0-9;]*m//g')$(status_extra xray | sed 's/\x1b\[[0-9;]*m//g')"
-  echo "VLESS+WS : $(status_label ws | sed 's/\x1b\[[0-9;]*m//g')$(status_extra ws | sed 's/\x1b\[[0-9;]*m//g')"
-  echo "Hy2      : $(status_label hy2 | sed 's/\x1b\[[0-9;]*m//g')$(status_extra hy2 | sed 's/\x1b\[[0-9;]*m//g')"
-  echo "TG_ACCEL : $(state_get TG_ACCEL)"
-  echo "SHARE    : ${SHARE_LINKS}"
+  echo "REALITY       : $(status_label xray | sed 's/\x1b\[[0-9;]*m//g')$(status_extra xray | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "XHTTP-REALITY : $(status_label rxh | sed 's/\x1b\[[0-9;]*m//g')$(status_extra rxh | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "VLESS+WS      : $(status_label ws | sed 's/\x1b\[[0-9;]*m//g')$(status_extra ws | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "VLESS+XHTTP   : $(status_label xhttp | sed 's/\x1b\[[0-9;]*m//g')$(status_extra xhttp | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "Hy2           : $(status_label hy2 | sed 's/\x1b\[[0-9;]*m//g')$(status_extra hy2 | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "TG_ACCEL      : $(state_get TG_ACCEL)"
+  echo "SHARE         : ${SHARE_LINKS}"
 }
 
 main() {
