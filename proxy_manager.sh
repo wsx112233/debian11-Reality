@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-readonly SCRIPT_VERSION="1.11.0"
+readonly SCRIPT_VERSION="1.12.0"
 
 # Cloudflare 橙云 HTTPS 回源端口（本脚本 VLESS+WS / VLESS+XHTTP 固定 SSL=Full，源站必须 TLS）
 # https://developers.cloudflare.com/fundamentals/reference/network-ports/
@@ -42,12 +42,10 @@ readonly HY2_GITHUB_API="https://api.github.com/repos/apernet/hysteria/releases/
 readonly XRAY_FALLBACK_TAGS=("v25.12.8" "v25.9.11" "v25.6.8" "v25.3.6" "v1.8.24")
 readonly HY2_FALLBACK_TAGS=("app/v2.6.1" "app/v2.5.0")
 
-# 高稳定 SNI 池：TLS 1.3 成熟、响应稳定、抗封锁表现好
+# 高稳定 SNI 池：已移除 Cloudflare 域名，避免成为开放 CF 中转入口
 readonly SNI_POOL=(
   "www.apple.com"
   "gateway.icloud.com"
-  "www.cloudflare.com"
-  "dash.cloudflare.com"
   "dl.google.com"
   "www.gstatic.com"
   "www.fastly.com"
@@ -58,9 +56,9 @@ readonly SNI_POOL=(
 
 readonly SNI_STABLE_FALLBACKS=(
   "www.apple.com"
-  "www.cloudflare.com"
   "dl.google.com"
   "www.mozilla.org"
+  "www.ubuntu.com"
 )
 
 readonly FINGERPRINT_POOL=("chrome" "safari" "firefox" "edge")
@@ -1050,7 +1048,6 @@ _now_ms() {
   fi
 }
 
-# 单次 TLS 1.3 握手延迟探测（毫秒）
 _single_tls_rtt_ms() {
   local sni="$1" t="${SNI_PROBE_TIMEOUT}" t0 t1 out
   t0=$(_now_ms)
@@ -1063,7 +1060,6 @@ _single_tls_rtt_ms() {
   return 1
 }
 
-# 多轮复测：必须通过全部轮次才视为稳定 SNI，返回平均 RTT（ms）
 probe_sni_tls() {
   local sni="$1" rounds="${2:-$SNI_PROBE_ROUNDS}"
   local r rtt sum=0 ok=0
@@ -1072,7 +1068,6 @@ probe_sni_tls() {
       sum=$(( sum + rtt ))
       ok=$(( ok + 1 ))
     else
-      # 若第一轮 TLS 1.3 失败，允许降级检验证书可用性（仅单轮且加罚 250ms）
       if (( ok == 0 )); then
         local out t0 t1
         t0=$(_now_ms)
@@ -1104,7 +1099,7 @@ pick_sni() {
 
   if [[ "$force_refresh" != "1" ]]; then
     winner=$(cache_get "good_sni" "$SNI_CACHE_TTL" 2>/dev/null || true)
-    if _is_allowed_sni_candidate "$winner"; then
+    if _is_allowed_sni_candidate "$winner" && ! [[ "$winner" =~ cloudflare\.com$ ]]; then
       if rtt=$(probe_sni_tls "$winner" 1 2>/dev/null); then
         log_ok "复用稳定 SNI: ${C_GREEN}${winner}${C_RESET} ${C_DIM}(~${rtt}ms)${C_RESET}"
         echo "$winner"
@@ -1198,6 +1193,9 @@ select_sni_interactive() {
     *)
       custom=$(echo "$input" | tr -d '[:space:]')
       if _is_allowed_sni_candidate "$custom"; then
+        if [[ "$custom" =~ cloudflare\.com$ ]]; then
+          log_warn "不建议将 Cloudflare 域名用作 REALITY SNI（易被当作免费 CF 中转入口）"
+        fi
         log_info "校验自定义 SNI 稳定性: ${custom} …"
         if rtt=$(probe_sni_tls "$custom" 2 2>/dev/null); then
           log_ok "自定义 SNI 稳定可用: ${custom} (~${rtt}ms)"
@@ -1906,7 +1904,7 @@ install_reality() {
   local t0 port sni
   t0=$(date +%s)
   ui_section "安装 REALITY-Vision"
-  log_info "协议: VLESS + TCP + REALITY + Vision · 随机高位端口 + 稳定 SNI 优选"
+  log_info "协议: VLESS + TCP + REALITY + Vision · 随机高位端口 + 非 CF 稳定 SNI 优选"
   ensure_sandbox
   install_deps
 
@@ -1961,7 +1959,7 @@ install_reality_xhttp() {
   local t0 port sni path mode
   t0=$(date +%s)
   ui_section "安装 VLESS + XHTTP + REALITY（免域名直连）"
-  log_info "协议: VLESS + XHTTP + REALITY · 稳定 SNI 优选 · 无需域名/CDN"
+  log_info "协议: VLESS + XHTTP + REALITY · 非 CF 稳定 SNI 优选 · 无需域名/CDN"
   ensure_sandbox
   install_deps
 
@@ -2187,7 +2185,7 @@ install_hy2_binary() {
 }
 
 gen_hy2_cert() {
-  local pool=("www.apple.com" "www.cloudflare.com" "dl.google.com" "www.fastly.com" "gateway.icloud.com")
+  local pool=("www.apple.com" "dl.google.com" "www.fastly.com" "gateway.icloud.com")
   local masq_host
   masq_host="${pool[$((RANDOM % ${#pool[@]}))]}"
   log_info "生成自签证书 + HTTPS 伪装回源 CN=${masq_host}"
