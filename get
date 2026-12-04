@@ -7,17 +7,14 @@ INSTALL_PATH="/usr/local/bin/proxy_manager.sh"
 TMP_FILE="$(mktemp)"
 trap 'rm -f "$TMP_FILE"' EXIT
 
-# 拼接时间戳参数，减少中间缓存命中旧版本的概率
 curl -fsSL --connect-timeout 10 --max-time 60 "${SCRIPT_URL}?t=$(date +%s)" -o "$TMP_FILE"
 
-# 校验非空、非 HTML 错误页，并通过 bash -n 语法检查
 [[ -s "$TMP_FILE" ]] || { echo "下载的脚本为空" >&2; exit 1; }
-if grep -qiE '<!DOCTYPE html|<html|404: Not Found' "$TMP_FILE"; then
-  echo "下载内容异常（疑似 HTML 或 404 页面）" >&2
+if ! head -n 1 "$TMP_FILE" | grep -q '^#!/usr/bin/env bash'; then
+  echo "下载内容异常（首行不是 #!/usr/bin/env bash）" >&2
   exit 1
 fi
 bash -n "$TMP_FILE"
 
-# 原子覆盖并赋权，随后以 root 权限运行
 install -m 755 "$TMP_FILE" "$INSTALL_PATH"
 exec bash "$INSTALL_PATH" "$@"
