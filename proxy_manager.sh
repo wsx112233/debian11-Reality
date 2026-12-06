@@ -982,7 +982,6 @@ fw_remove_all_recorded() {
 #-------------------------------------------------------------------------------
 #  并发测速挑最低延迟 SNI（更稳）
 #-------------------------------------------------------------------------------
-# 测量单次 TLS 握手延迟（毫秒）；失败返回 1
 measure_sni_rtt_ms() {
   local sni="$1"
   local t="${SNI_PROBE_TIMEOUT}"
@@ -1018,7 +1017,6 @@ measure_sni_rtt_ms() {
   return 0
 }
 
-# 并发探测多个候选 SNI，挑出握手延迟最低的域名
 pick_sni() {
   local cached candidate workdir results_dir rtt pid winner="" best_rtt=999999
   local -a shuffled=() pids=()
@@ -1043,7 +1041,6 @@ pick_sni() {
   for candidate in "${shuffled[@]}"; do
     [[ "$candidate" =~ (cloudflare|microsoft|bing|azure|office|live\.com|msn\.com|windows|xbox) ]] && continue
 
-    # 凑够足够多的可用样本后即可停止派生新子进程
     sampled=$(find "$results_dir" -type f 2>/dev/null | wc -l | tr -d '[:space:]')
     if [[ "$sampled" =~ ^[0-9]+$ ]] && (( sampled >= SNI_TARGET_SAMPLES )); then
       break
@@ -1064,7 +1061,6 @@ pick_sni() {
     fi
   done
 
-  # 等待并发探测收尾（最多等待超时时间 + 1s）
   local waited=0
   local max_wait=$(( SNI_PROBE_TIMEOUT + 1 ))
   while (( waited < max_wait * 4 )); do
@@ -1085,7 +1081,6 @@ pick_sni() {
   done
   wait 2>/dev/null || true
 
-  # 汇总所有测速结果并挑选最低延迟
   if compgen -G "${results_dir}/*" >/dev/null 2>&1; then
     while read -r rtt host_sni; do
       [[ -z "$rtt" || -z "$host_sni" ]] && continue
@@ -1449,6 +1444,7 @@ uninstall_tg_accel() {
 #-------------------------------------------------------------------------------
 install_xray_binary() {
   if [[ -x "$XRAY_BIN" ]] && "$XRAY_BIN" version &>/dev/null; then
+    mkdir -p "$XRAY_DIR"
     log_ok "Xray 核心已存在"
     return 0
   fi
@@ -1491,6 +1487,8 @@ install_xray_binary() {
     rm -rf "$tmp"
     die "Xray 压缩包损坏或非合法 zip"
   fi
+
+  mkdir -p "$BIN_DIR" "$XRAY_DIR"
   install -m 755 "$found" "$XRAY_BIN"
   [[ -f "${tmp}/out/geoip.dat" ]] && install -m 644 "${tmp}/out/geoip.dat" "${XRAY_DIR}/geoip.dat"
   [[ -f "${tmp}/out/geosite.dat" ]] && install -m 644 "${tmp}/out/geosite.dat" "${XRAY_DIR}/geosite.dat"
@@ -1632,6 +1630,7 @@ EOF
     return 0
   fi
 
+  mkdir -p "$XRAY_DIR" "$LOG_DIR"
   cat > "${XRAY_DIR}/config.json" <<EOF
 {
   "log": {
@@ -1885,6 +1884,7 @@ uninstall_vless_ws() {
 #-------------------------------------------------------------------------------
 install_hy2_binary() {
   if [[ -x "$HY2_BIN" ]] && "$HY2_BIN" version &>/dev/null; then
+    mkdir -p "$HY2_DIR"
     log_ok "Hysteria2 核心已存在"
     return 0
   fi
@@ -1922,6 +1922,7 @@ install_hy2_binary() {
     log_tip "手动下载 ${asset_name} → ${HY2_BIN}"
     die "请检查网络后重试"
   fi
+  mkdir -p "$BIN_DIR" "$HY2_DIR"
   install -m 755 "${tmp}/hy2" "$HY2_BIN"
   rm -rf "$tmp"
   chmod +x "$HY2_BIN"
@@ -1932,6 +1933,7 @@ gen_hy2_cert() {
   local pool=("fonts.gstatic.com" "ajax.googleapis.com" "static.hdslb.com" "res.wx.qq.com" "secure.gravatar.com" "releases.ubuntu.com")
   local masq_host
   masq_host="${pool[$((RANDOM % ${#pool[@]}))]}"
+  mkdir -p "$HY2_DIR"
   log_info "生成自签 TLS 证书 + 伪装站点 CN=${masq_host}"
   openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 3650 \
@@ -2030,13 +2032,13 @@ write_hy2_config() {
   local sw_init sw_max cw_init cw_max streams
   local obfs_pass obfs_block=""
 
+  mkdir -p "$HY2_DIR"
   password=$(state_get "HY2_PASSWORD")
   if [[ -z "$password" ]]; then
     password=$(rand_password 24)
     state_set "HY2_PASSWORD" "$password"
   fi
 
-  # Hy2 默认自动生成 Salamander 混淆密码（若已存在则沿用）
   obfs_pass=$(state_get "HY2_OBFS")
   if [[ -z "$obfs_pass" ]]; then
     obfs_pass=$(rand_password 20)
@@ -2201,7 +2203,6 @@ install_hysteria2() {
   log_step "1/4 · 配置端口、Salamander 混淆与端口跳跃"
   port=$(pick_port "udp" "Hysteria2 主端口")
 
-  # 默认自动生成 Salamander 混淆密码，允许用户回车采用或自定义
   default_obfs=$(state_get "HY2_OBFS")
   [[ -z "$default_obfs" ]] && default_obfs=$(rand_password 20)
   custom_obfs=$(ask "Salamander 混淆密码（默认自动生成，直接回车采用）" "$default_obfs")
@@ -2325,7 +2326,7 @@ purge_all_script_artifacts() {
 }
 
 #-------------------------------------------------------------------------------
-#  客户端分享链接、二维码与诊断
+#  客户端分享链接、二维码与诊断（适配 Throne PC 与 husi Android）
 #-------------------------------------------------------------------------------
 urlencode() {
   local s="$1"
@@ -2352,7 +2353,7 @@ share_write_header() {
   mkdir -p "$SHARE_DIR"
   {
     echo "# VPS Proxy Manager v${SCRIPT_VERSION} · $(date '+%F %T %z')"
-    echo "# 完整导入链接 · chmod 600 · 卸载协议时自动更新/清理"
+    echo "# 适配 Throne (PC) 与 husi (Android) · chmod 600"
     echo "# sudo cat ${SHARE_LINKS}"
     echo
   } > "$SHARE_LINKS"
@@ -2448,7 +2449,8 @@ build_hy2_link() {
   else
     tag="Hy2-IPv4"
   fi
-  qs="insecure=1&sni=${masq_host}"
+  # 兼容 Throne 与 husi：保留 insecure=1、allowInsecure=1 与 sni，端口跳跃使用 mport=start-end
+  qs="insecure=1&allowInsecure=1&sni=${masq_host}"
   if [[ "$(state_get HY2_HOP)" == "1" && -n "$hop_s" && -n "$hop_e" ]]; then
     qs+="&mport=${hop_s}-${hop_e}"
     tag="${tag}-hop"
@@ -2479,7 +2481,7 @@ build_ws_link() {
   h=$(format_host_for_uri "$addr")
   if [[ "$mode" == "direct" ]]; then
     name=$(urlencode "VLESS-WS-direct")
-    echo "vless://${uuid}@${h}:${port}?encryption=none&security=tls&type=ws&host=${enc_host}&path=${enc_path}&sni=${enc_host}&fp=chrome&allowInsecure=1#${name}"
+    echo "vless://${uuid}@${h}:${port}?encryption=none&security=tls&type=ws&host=${enc_host}&path=${enc_path}&sni=${enc_host}&fp=chrome&allowInsecure=1&insecure=1#${name}"
   else
     name=$(urlencode "VLESS-WS-CF")
     echo "vless://${uuid}@${h}:${port}?encryption=none&security=tls&type=ws&host=${enc_host}&path=${enc_path}&sni=${enc_host}&fp=chrome#${name}"
@@ -2523,6 +2525,7 @@ show_xray_link() {
   emit_line "SNI     " "$(state_get XRAY_SNI)"
   emit_line "PBK     " "$(state_get XRAY_PUBKEY)"
   emit_line "SID     " "$(state_get XRAY_SHORTID)  fp=chrome"
+  emit_line "客户端  " "Throne / husi 均支持直接导入 vless:// 链接"
   hr
   emit_link_block "REALITY 导入链接" "$link_primary"
   if is_ipv6 "$ip6" && is_ipv4 "$ip4"; then
@@ -2549,13 +2552,14 @@ show_hy2_link() {
   print_address_summary
   emit_line "主端口  " "${C_GREEN}$(state_get HY2_PORT)/UDP${C_RESET}"
   if [[ "$(state_get HY2_HOP)" == "1" ]]; then
-    emit_line "端口跳跃" "$(state_get HY2_HOP_START)-$(state_get HY2_HOP_END) → 主端口"
+    emit_line "端口跳跃" "$(state_get HY2_HOP_START)-$(state_get HY2_HOP_END) → 主端口 (mport)"
   else
     emit_line "端口跳跃" "未启用"
   fi
   emit_line "密码    " "$(state_get HY2_PASSWORD)"
   emit_line "混淆    " "salamander · $(state_get HY2_OBFS)"
-  emit_line "SNI/伪装" "${masq_host} · insecure=1"
+  emit_line "SNI/伪装" "${masq_host} · insecure=1 / allowInsecure=1"
+  emit_line "客户端  " "Throne / husi 导入后若未自动填 hop/obfs 可手动核对"
   local _tier _bw
   _tier=$(state_get "HY2_TIER"); _bw=$(state_get "HY2_BW")
   [[ -n "$_tier" ]] && emit_line "档位    " "${_tier} · ${_bw:-auto}"
