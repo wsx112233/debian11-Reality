@@ -409,16 +409,16 @@ get_public_ipv6() {
 }
 
 get_public_ip() {
-  # IPv4 优先：所有客户端网络都能访问；IPv6 只作备用
+  # 默认 IPv6 优先，IPv4 备用（两个都没有时退回 127.0.0.1，地址栏会提示手动修改）
   local ip4 ip6
-  ip4=$(get_public_ipv4 2>/dev/null || true)
-  if is_ipv4 "$ip4"; then
-    echo "$ip4"
-    return 0
-  fi
   ip6=$(get_public_ipv6 2>/dev/null || true)
   if is_ipv6 "$ip6"; then
     echo "$ip6"
+    return 0
+  fi
+  ip4=$(get_public_ipv4 2>/dev/null || true)
+  if is_ipv4 "$ip4"; then
+    echo "$ip4"
     return 0
   fi
   echo "127.0.0.1"
@@ -437,14 +437,14 @@ format_host_for_uri() {
   fi
 }
 
-# 分享链接使用的地址列表：IPv4 在前（通用可达），检测到公网 IPv6 时再追加一条备用。
+# 分享链接使用的地址列表：检测到公网 IPv6 时排在最前（默认优先），公网 IPv4 作为备用跟在后面。
 # 屏幕展示与分享文件都走这里，保证两处的链接完全一致。
 share_addrs() {
   local ip4 ip6
-  ip4=$(get_public_ipv4 2>/dev/null || true)
   ip6=$(get_public_ipv6 2>/dev/null || true)
-  is_ipv4 "$ip4" && echo "$ip4"
+  ip4=$(get_public_ipv4 2>/dev/null || true)
   is_ipv6 "$ip6" && echo "$ip6"
+  is_ipv4 "$ip4" && echo "$ip4"
   return 0
 }
 
@@ -452,15 +452,15 @@ print_address_summary() {
   local ip4 ip6
   ip4=$(get_public_ipv4 2>/dev/null || true)
   ip6=$(get_public_ipv6 2>/dev/null || true)
-  if is_ipv4 "$ip4"; then
-    echo -e "  地址(首选) : ${C_GREEN}${ip4}${C_RESET}  ${C_DIM}[IPv4]${C_RESET}"
-    if is_ipv6 "$ip6"; then
-      echo -e "  地址(备用) : ${ip6}  ${C_DIM}[IPv6 · 客户端网络支持 IPv6 时可用]${C_RESET}"
+  if is_ipv6 "$ip6"; then
+    echo -e "  地址(首选) : ${C_GREEN}${ip6}${C_RESET}  ${C_DIM}[IPv6]${C_RESET}"
+    if is_ipv4 "$ip4"; then
+      echo -e "  地址(备用) : ${ip4}  ${C_DIM}[IPv4 · 客户端所在网络不支持 IPv6 时可用]${C_RESET}"
     else
-      echo -e "  ${C_DIM}(未检测到公网 IPv6，仅使用 IPv4)${C_RESET}"
+      echo -e "  ${C_DIM}(未检测到公网 IPv4，仅使用 IPv6)${C_RESET}"
     fi
-  elif is_ipv6 "$ip6"; then
-    echo -e "  地址(仅)   : ${C_GREEN}${ip6}${C_RESET}  ${C_DIM}[IPv6 · 本机没有公网 IPv4]${C_RESET}"
+  elif is_ipv4 "$ip4"; then
+    echo -e "  地址(首选) : ${C_GREEN}${ip4}${C_RESET}  ${C_DIM}[IPv4 · 本机没有公网 IPv6]${C_RESET}"
   else
     echo -e "  ${C_DIM}(未检测到公网 IP，链接将使用 127.0.0.1，请手动改成服务器地址)${C_RESET}"
   fi
@@ -529,7 +529,6 @@ collect_deps() {
     "openssl:openssl"
     "tar:tar"
     "unzip:unzip"
-    "qrencode:qrencode"
     "iptables:iptables"
     "ss:iproute2"
     "systemctl:systemd"
@@ -2595,7 +2594,7 @@ purge_all_script_artifacts() {
 }
 
 #-------------------------------------------------------------------------------
-#  客户端分享链接、二维码与诊断
+#  客户端分享链接与诊断
 #-------------------------------------------------------------------------------
 urlencode() {
   local s="$1" mode="${2:-}" out=""
@@ -2660,8 +2659,8 @@ share_flush_notice() {
   fi
 }
 
-# 重写分享文件。与屏幕展示走同一套 build_*_link + share_addrs，
-# 保证“卸载某个协议”之后其余协议的 IPv4/IPv6 链接一条不少
+# 重写分享文件。与屏幕展示走同一套 build_*_link + share_addrs（IPv6 优先、IPv4 备用），
+# 保证“卸载某个协议”之后其余协议的 IPv6/IPv4 链接一条不少
 refresh_share_file() {
   [[ "${PURGING:-0}" == "1" ]] && return 0
   if ! any_protocol_installed; then
@@ -2669,7 +2668,7 @@ refresh_share_file() {
     return 0
   fi
   share_write_header
-  local addr ip4 host
+  local addr addrs host
   if is_reality_installed; then
     for addr in $(share_addrs); do
       share_append_link "REALITY" "$(build_vless_link "$addr")"
@@ -2677,9 +2676,12 @@ refresh_share_file() {
   fi
   if is_ws_installed; then
     host=$(state_get "XRAY_WS_HOST")
-    ip4=$(get_public_ipv4 2>/dev/null || true)
     share_append_link "VLESS-WS-CF" "$(build_ws_link "$host")"
-    share_append_link "VLESS-WS-direct" "$(build_ws_link "${ip4:-$host}" "direct")"
+    # 直连调试链接同样 IPv6 优先、IPv4 备用；一个公网地址都没检测到时退回域名
+    addrs=$(share_addrs)
+    for addr in ${addrs:-$host}; do
+      share_append_link "VLESS-WS-direct" "$(build_ws_link "$addr" "direct")"
+    done
   fi
   if is_hy2_installed; then
     for addr in $(share_addrs); do
@@ -2699,7 +2701,7 @@ build_vless_link() {
   pub=$(state_get "XRAY_PUBKEY")
   sni=$(state_get "XRAY_SNI")
   short_id=$(state_get "XRAY_SHORTID")
-  # 节点名也是二维码内容的一部分，尽量短，二维码才小、才好扫
+  # 节点名标明地址族且不带空格（安卓端导入时会按空格切分）：IPv6 链接在前，IPv4 链接备用
   if is_ipv6 "$ip"; then
     tag="REALITY-v6"
   else
@@ -2766,7 +2768,10 @@ build_ws_link() {
   enc_host=$(urlencode "$host_hdr")
   h=$(format_host_for_uri "$addr")
   if [[ "$mode" == "direct" ]]; then
-    name=$(urlencode "VLESS-WS-direct")
+    # 直连链接按地址族命名，与 REALITY-v6 / Hy2-v4 的后缀一致；拿不到公网 IP（退回域名）时不带后缀
+    if is_ipv6 "$addr"; then name=$(urlencode "VLESS-WS-direct-v6")
+    elif is_ipv4 "$addr"; then name=$(urlencode "VLESS-WS-direct-v4")
+    else name=$(urlencode "VLESS-WS-direct"); fi
     # 源站是自签证书，直连必须跳过校验。allowInsecure 是 v2rayN / NekoBox 的写法
     # （PC 端 NekoBox 只要该参数非空即开启，安卓端认 1/true），insecure 是 sing-box 系客户端的写法；
     # 两端各读各的，多带一个不影响，这样直连链接在哪边都不会因为证书校验失败而连不上
@@ -2777,79 +2782,13 @@ build_ws_link() {
   fi
 }
 
-# 去掉 ANSI 转义后的可见宽度（逐行取最大值）
-_qr_visible_width() {
-  local line max=0 probe=$'\xe2\x96\x88' utf8=1
-  # 未配置 UTF-8 locale 的会话（LANG 为空即 C locale）里 ${#line} 数的是字节，一个方块字符会被算成 3 列；
-  # 这时先去掉 UTF-8 续字节再数，两种 locale 下得到的都是字符数
-  [[ "${#probe}" == "1" ]] || utf8=0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line=$(printf '%s' "$line" | sed $'s/\e\\[[0-9;]*m//g')
-    (( utf8 )) || line="${line//[$'\x80'-$'\xbf']/}"
-    (( ${#line} > max )) && max=${#line}
-  done
-  echo "$max"
-}
-
-# 控制终端的 "行 列"；拿不到（管道/无 tty）时输出为空
-_term_size() {
-  [[ -r /dev/tty && -w /dev/tty ]] || return 0
-  stty size < /dev/tty 2>/dev/null || true
-}
-
-# 渲染二维码文本：纠错级别 L（同样的内容二维码更小，手机更容易扫）
-_qr_render() {
-  local content="$1" margin="${2:-2}" qr=""
-  qr=$(qrencode -t ANSIUTF8 -l L -m "$margin" "$content" 2>/dev/null) \
-    && { printf '%s\n' "$qr"; return 0; }
-  # 终端不支持半块字符配色时的退路
-  qrencode -t UTF8 -l L -m "$margin" "$content" 2>/dev/null \
-    || qrencode -t ANSIUTF8 "$content" 2>/dev/null \
-    || qrencode -t UTF8 "$content" 2>/dev/null \
-    || true
-}
-
-print_qr() {
-  local content="$1" title="${2:-QR}"
-  if ! command -v qrencode &>/dev/null; then
-    log_warn "未安装 qrencode，跳过二维码（apt install qrencode）"
-    return 0
-  fi
-  local qr rows="" cols="" width=0 lines=0
-  read -r rows cols < <(_term_size) || true
-  qr=$(_qr_render "$content" 2)
-  if [[ -z "$qr" ]]; then
-    log_warn "二维码生成失败，请直接复制链接导入"
-    return 0
-  fi
-  # 二维码一旦被折行或截断就无法识别：先量一下放不放得下，
-  # 终端较窄时把留白边距从 2 降到 1，仍然放不下就明确提示
-  if [[ "$cols" =~ ^[0-9]+$ ]]; then
-    width=$(printf '%s\n' "$qr" | _qr_visible_width)
-    if (( cols < width + 2 )); then
-      qr=$(_qr_render "$content" 1)
-      width=$(printf '%s\n' "$qr" | _qr_visible_width)
-    fi
-  fi
-  if [[ "$rows" =~ ^[0-9]+$ && "$cols" =~ ^[0-9]+$ ]]; then
-    lines=$(printf '%s\n' "$qr" | wc -l)
-    if (( cols < width + 2 )); then
-      log_warn "二维码宽 ${width} 列，当前终端只有 ${cols} 列，终端列数不足会被折行而无法扫描：请把窗口拉宽，或直接复制链接导入"
-    elif (( rows < lines + 1 )); then
-      log_warn "二维码高 ${lines} 行，当前终端只有 ${rows} 行，显示不完整：请先把窗口拉高/最大化再扫码，或直接复制链接导入"
-    fi
-  fi
-  echo -e "  ${C_BOLD}--- ${title} 二维码 ---${C_RESET}"
-  printf '%s\n' "$qr"
-}
-
+# 展示一条链接并写入分享文件。只在终端输出链接文本，不画二维码：
+# SSH 终端里的二维码手机基本扫不出来，导入请走剪贴板 / 分享文件
 emit_link_block() {
   local title="$1" link="$2"
   share_append_link "$title" "$link"
   echo -e "  ${C_CYAN}${title}${C_RESET}"
   echo "  $link"
-  echo
-  print_qr "$link" "$title"
   echo
 }
 
@@ -2871,8 +2810,10 @@ show_xray_link() {
     if (( first )); then
       emit_link_block "REALITY 导入链接" "$(build_vless_link "$addr")"
       first=0
-    else
+    elif is_ipv6 "$addr"; then
       emit_link_block "REALITY IPv6 备用" "$(build_vless_link "$addr")"
+    else
+      emit_link_block "REALITY IPv4 备用" "$(build_vless_link "$addr")"
     fi
   done
 }
@@ -2906,22 +2847,22 @@ show_hy2_link() {
     if (( first )); then
       emit_link_block "Hysteria2 导入链接" "$(build_hy2_link "$addr")"
       first=0
-    else
+    elif is_ipv6 "$addr"; then
       emit_link_block "Hysteria2 IPv6 备用" "$(build_hy2_link "$addr")"
+    else
+      emit_link_block "Hysteria2 IPv4 备用" "$(build_hy2_link "$addr")"
     fi
   done
 }
 
 show_ws_link() {
   is_ws_installed || return 0
-  local host path port uuid link_cf link_direct ip4 tip4 tip6
+  local host path port uuid link_cf addr addrs first=1 tip4 tip6
   host=$(state_get "XRAY_WS_HOST")
   path=$(state_get "XRAY_WS_PATH")
   port=$(state_get "XRAY_WS_PORT")
   uuid=$(state_get "XRAY_UUID")
-  ip4=$(get_public_ipv4 2>/dev/null || true)
   link_cf=$(build_ws_link "$host")
-  link_direct=$(build_ws_link "${ip4:-$host}" "direct")
   tip4=$(get_public_ipv4 2>/dev/null || true)
   tip6=$(get_public_ipv6 2>/dev/null || true)
 
@@ -2940,16 +2881,27 @@ show_ws_link() {
   [[ -n "$tip6" ]] && emit_line "DNS AAAA" "$tip6"
   hr
   emit_link_block "VLESS-WS-CF" "$link_cf"
-  emit_link_block "VLESS-WS-direct(调试)" "$link_direct"
+  # 直连调试链接与 REALITY / Hy2 一致：IPv6 优先、IPv4 备用；一个公网地址都没检测到时退回域名
+  addrs=$(share_addrs)
+  for addr in ${addrs:-$host}; do
+    if (( first )); then
+      emit_link_block "VLESS-WS-direct(调试)" "$(build_ws_link "$addr" "direct")"
+      first=0
+    elif is_ipv6 "$addr"; then
+      emit_link_block "VLESS-WS-direct IPv6 备用" "$(build_ws_link "$addr" "direct")"
+    else
+      emit_link_block "VLESS-WS-direct IPv4 备用" "$(build_ws_link "$addr" "direct")"
+    fi
+  done
 }
 
 # NekoBox（PC 版 NekoRay / 安卓版 NekoBox for Android）的导入方式
 nekobox_import_tips() {
   echo
-  log_tip "${C_BOLD}NekoBox 导入${C_RESET}${C_DIM}（链接已按 NekoBox PC/安卓两端的解析规则核对）${C_RESET}"
-  log_tip "PC 端  ：复制上面的链接 → 主界面「从剪贴板添加」；或用「扫描 QR Code」对准屏幕二维码"
-  log_tip "安卓端 ：主界面「添加服务器配置」→「扫描二维码」对准屏幕二维码；或复制链接后从剪贴板导入"
-  log_tip "小提示 ：二维码显示不全时把终端窗口拉大再扫；全部节点可一次导出：sudo cat ${SHARE_LINKS}"
+  log_tip "${C_BOLD}NekoBox 导入${C_RESET}${C_DIM}（链接已按 NekoBox PC/安卓两端的解析规则核对；IPv6 链接在前、IPv4 链接备用）${C_RESET}"
+  log_tip "PC 端  ：复制上面的链接 → 主界面「从剪贴板添加」"
+  log_tip "安卓端 ：主界面点「+」（添加服务器配置）→「从剪切板导入」（先复制链接），或选「从文件中导入」"
+  log_tip "小提示 ：全部节点可一次导出：sudo cat ${SHARE_LINKS}"
 }
 
 show_all_links() {
@@ -3220,7 +3172,7 @@ print_banner() {
   printf "  VLESS-WS  %b%s\n" "$(status_label ws)" "$(status_extra ws)"
   printf "  Hy2       %b%s\n" "$(status_label hy2)" "$(status_extra hy2)"
   hr
-  echo -e "  ${C_WHITE}[1]${C_RESET} 安装    ${C_WHITE}[2]${C_RESET} 卸载    ${C_WHITE}[3]${C_RESET} 节点/二维码"
+  echo -e "  ${C_WHITE}[1]${C_RESET} 安装    ${C_WHITE}[2]${C_RESET} 卸载    ${C_WHITE}[3]${C_RESET} 节点链接"
   echo -e "  ${C_WHITE}[4]${C_RESET} 服务    ${C_WHITE}[5]${C_RESET} 诊断    ${C_WHITE}[0]${C_RESET} 退出"
   hr
   echo
@@ -3260,9 +3212,10 @@ usage() {
   -v          显示脚本版本
   --status    查看协议状态摘要
   --diagnose  执行连通性与配置诊断
-  --links     输出全部节点链接与二维码并写入分享文件
+  --links     输出全部节点链接并写入分享文件（IPv6 优先，IPv4 备用）
               链接按 NekoBox（PC / 安卓）与 v2rayN 的解析规则生成；
-              分享文件可直接「从文件导入」NekoBox，内容也可整体粘贴后「从剪贴板添加」
+              分享文件内容整体复制后可在 NekoBox PC 端「从剪贴板添加」，
+              安卓端可直接「从文件中导入」该文件
 
 分享文件位置:
   ${SHARE_LINKS} (权限 600，全部协议卸载后自动清理)
