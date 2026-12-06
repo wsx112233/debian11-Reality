@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 readonly SCRIPT_VERSION="2.1.0"
 
 # Cloudflare 橙云 HTTPS 回源端口（本脚本 VLESS+WS 固定 SSL=Full，源站必须 TLS）
@@ -259,7 +260,7 @@ state_set() {
   [[ "${PURGING:-0}" == "1" ]] && return 0
   ensure_sandbox
   local tmp
-  tmp=$(mktemp)
+  tmp=$(mktemp "${STATE_FILE}.tmp.XXXXXX")
   if [[ -f "$STATE_FILE" ]]; then
     grep -v "^${key}=" "$STATE_FILE" > "$tmp" || true
   fi
@@ -1791,7 +1792,7 @@ EOF
   "log": {
     "loglevel": "warning",
     "access": "none",
-    "error": "${LOG_DIR}/xray-error.log"
+    "error": ""
   },
   "inbounds": [
 ${inbounds}
@@ -1817,6 +1818,7 @@ write_xray_systemd() {
   cat > "/etc/systemd/system/${XRAY_SVC}" <<EOF
 [Unit]
 Description=VPS Proxy Manager - Xray (REALITY / VLESS-WS)
+StartLimitIntervalSec=0
 Documentation=https://github.com/XTLS/Xray-core
 After=network-online.target
 Wants=network-online.target
@@ -1828,13 +1830,13 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ExecStart=${XRAY_BIN} run -c ${XRAY_DIR}/config.json
-Restart=on-failure
+Restart=always
 RestartSec=5s
 LimitNOFILE=1048576
 LimitNPROC=512
 TasksMax=infinity
-StandardOutput=append:${LOG_DIR}/xray-stdout.log
-StandardError=append:${LOG_DIR}/xray-stderr.log
+StandardOutput=journal
+StandardError=journal
 ProtectSystem=full
 ProtectHome=true
 ReadWritePaths=${SANDBOX_ROOT}
@@ -2384,6 +2386,7 @@ write_hy2_systemd() {
   cat > "/etc/systemd/system/${HY2_SVC}" <<EOF
 [Unit]
 Description=VPS Proxy Manager - Hysteria2
+StartLimitIntervalSec=0
 Documentation=https://v2.hysteria.network/
 After=network-online.target
 Wants=network-online.target
@@ -2395,14 +2398,14 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 NoNewPrivileges=true
 ExecStart=${HY2_BIN} server -c ${HY2_DIR}/config.yaml
-Restart=on-failure
+Restart=always
 RestartSec=3s
 LimitNOFILE=1048576
 LimitNPROC=65535
 TasksMax=infinity
 Environment=HYSTERIA_LOG_LEVEL=warn
-StandardOutput=append:${LOG_DIR}/hy2-stdout.log
-StandardError=append:${LOG_DIR}/hy2-stderr.log
+StandardOutput=journal
+StandardError=journal
 ProtectSystem=full
 ProtectHome=true
 ReadWritePaths=${SANDBOX_ROOT}
@@ -3250,6 +3253,9 @@ main() {
   done
 
   check_root
+  command -v flock >/dev/null 2>&1 || die "Missing flock (install util-linux)"
+  exec 9>/run/lock/vps-proxy-manager.lock
+  flock -n 9 || die "Another proxy manager is running"
   check_debian
   ensure_sandbox
 
