@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="2.1.0"
 
 # Cloudflare 橙云 HTTPS 回源端口（本脚本 VLESS+WS 固定 SSL=Full，源站必须 TLS）
 # https://developers.cloudflare.com/fundamentals/reference/network-ports/
@@ -38,10 +38,16 @@ readonly DL_SPEED_LIMIT=512
 
 readonly XRAY_SVC="xray-custom.service"
 readonly HY2_SVC="hy2-custom.service"
+# 开机恢复端口跳跃 NAT 规则的一次性服务（NAT 规则不会随 systemd 服务自动还原）
+readonly HY2_HOP_SVC="hy2-hop-rules.service"
+readonly HY2_HOP_BOOT_SH="${HY2_DIR}/port-hop.sh"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-vps-proxy-mgr.conf"
 
-readonly XRAY_GITHUB_API="https://api.github.com/repos/XTLS/Xray-core/releases/latest"
-readonly HY2_GITHUB_API="https://api.github.com/repos/apernet/hysteria/releases/latest"
+# Hysteria 仓库已由 apernet/hysteria 迁移到 HyNetworks/hysteria（旧地址靠 GitHub 跳转，镜像站不一定跟随）
+readonly XRAY_REPO="XTLS/Xray-core"
+readonly HY2_REPO="HyNetworks/hysteria"
+readonly XRAY_GITHUB_API="https://api.github.com/repos/${XRAY_REPO}/releases/latest"
+readonly HY2_GITHUB_API="https://api.github.com/repos/${HY2_REPO}/releases/latest"
 readonly XRAY_FALLBACK_TAGS=("v25.12.8" "v25.9.11" "v25.6.8" "v25.3.6" "v1.8.24")
 readonly HY2_FALLBACK_TAGS=("app/v2.6.1" "app/v2.5.0")
 
@@ -152,7 +158,9 @@ badge_off()  { echo -e "${C_DIM}· 未装${C_RESET}"; }
 
 pause_return() {
   echo
-  _tty_read "$(echo -e "  ${C_DIM}按 Enter 返回主菜单…${C_RESET}")" >/dev/null || true
+  # 不吞掉非零退出：输入流已结束（EOF）时 _tty_read 会报错退出，这里必须把退出传出去，
+  # 否则主菜单拿不到任何输入又会转下去变成死循环
+  _tty_read "$(echo -e "  ${C_DIM}按 Enter 返回主菜单…${C_RESET}")" >/dev/null
 }
 
 emit_line() {
@@ -162,9 +170,13 @@ emit_line() {
 _tty_read() {
   local prompt="$1" reply=""
   if [[ -r /dev/tty ]]; then
-    read -r -p "$prompt" reply < /dev/tty || true
-  else
-    read -r -p "$prompt" reply || true
+    # 有控制终端：Ctrl-D 产生的 EOF 是瞬时的，按“空输入”处理即可
+    read -r -p "$prompt" reply < /dev/tty || reply=""
+  elif ! read -r -p "$prompt" reply; then
+    # 没有控制终端且输入流已到结尾：之后每次 read 都会立刻 EOF，
+    # 交互菜单会变成刷屏死循环，所以直接带提示退出
+    log_err "检测到输入结束（EOF）：当前不是交互终端，请改用参数方式运行（--status / --links / --diagnose）"
+    exit 1
   fi
   printf '%s' "$reply"
 }
@@ -198,7 +210,8 @@ is_ipv4() {
   read -r -a octets <<< "$ip"
   local o
   for o in "${octets[@]}"; do
-    (( o >= 0 && o <= 255 )) || return 1
+    # 10# 前缀：避免 08/09 被当成八进制报错
+    (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
   done
   return 0
 }
@@ -226,9 +239,10 @@ rand_hex() {
 rand_password() {
   local len="${1:-24}"
   if command -v openssl &>/dev/null; then
-    openssl rand -base64 64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c "$len"
+    # head 提前关闭管道会让上游收到 SIGPIPE，在 pipefail 下整条管道被判失败，这里只取输出不看退出码
+    openssl rand -base64 64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c "$len" || true
   else
-    LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c "$len"
+    LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c "$len" || true
   fi
 }
 
@@ -297,10 +311,19 @@ mem_tier() {
   fi
 }
 
+# 默认路由的出口网卡：按 "dev" 关键字取值，兼容 "default dev eth0" 这种没有网关的写法
+_default_iface() {
+  ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
+}
+
+_default_iface6() {
+  ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
+}
+
 detect_nic_mbps() {
   local iface speed
-  iface=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
-  [[ -z "$iface" ]] && iface=$(ip -6 route show default 2>/dev/null | awk '{print $5; exit}')
+  iface=$(_default_iface)
+  [[ -z "$iface" ]] && iface=$(_default_iface6)
   if [[ -n "$iface" && -r "/sys/class/net/${iface}/speed" ]]; then
     speed=$(cat "/sys/class/net/${iface}/speed" 2>/dev/null || echo -1)
     if [[ "$speed" =~ ^[0-9]+$ ]] && (( speed > 0 )); then
@@ -386,15 +409,16 @@ get_public_ipv6() {
 }
 
 get_public_ip() {
-  local ip6 ip4
-  ip6=$(get_public_ipv6 2>/dev/null || true)
-  if is_ipv6 "$ip6"; then
-    echo "$ip6"
-    return 0
-  fi
+  # IPv4 优先：所有客户端网络都能访问；IPv6 只作备用
+  local ip4 ip6
   ip4=$(get_public_ipv4 2>/dev/null || true)
   if is_ipv4 "$ip4"; then
     echo "$ip4"
+    return 0
+  fi
+  ip6=$(get_public_ipv6 2>/dev/null || true)
+  if is_ipv6 "$ip6"; then
+    echo "$ip6"
     return 0
   fi
   echo "127.0.0.1"
@@ -413,21 +437,32 @@ format_host_for_uri() {
   fi
 }
 
-print_address_summary() {
-  local primary ip4 ip6
-  primary=$(get_public_ip)
-  ip6=$(get_public_ipv6 2>/dev/null || true)
+# 分享链接使用的地址列表：IPv4 在前（通用可达），检测到公网 IPv6 时再追加一条备用。
+# 屏幕展示与分享文件都走这里，保证两处的链接完全一致。
+share_addrs() {
+  local ip4 ip6
   ip4=$(get_public_ipv4 2>/dev/null || true)
-  if is_ipv6 "$primary"; then
-    echo -e "  地址(优先) : ${C_GREEN}${primary}${C_RESET}  ${C_DIM}[IPv6]${C_RESET}"
-    [[ -n "$ip4" ]] && echo -e "  地址(备用) : ${ip4}  ${C_DIM}[IPv4]${C_RESET}"
-  else
-    echo -e "  地址(优先) : ${C_GREEN}${primary}${C_RESET}  ${C_DIM}[IPv4]${C_RESET}"
+  ip6=$(get_public_ipv6 2>/dev/null || true)
+  is_ipv4 "$ip4" && echo "$ip4"
+  is_ipv6 "$ip6" && echo "$ip6"
+  return 0
+}
+
+print_address_summary() {
+  local ip4 ip6
+  ip4=$(get_public_ipv4 2>/dev/null || true)
+  ip6=$(get_public_ipv6 2>/dev/null || true)
+  if is_ipv4 "$ip4"; then
+    echo -e "  地址(首选) : ${C_GREEN}${ip4}${C_RESET}  ${C_DIM}[IPv4]${C_RESET}"
     if is_ipv6 "$ip6"; then
-      echo -e "  地址(IPv6) : ${ip6}"
+      echo -e "  地址(备用) : ${ip6}  ${C_DIM}[IPv6 · 客户端网络支持 IPv6 时可用]${C_RESET}"
     else
-      echo -e "  ${C_DIM}(未检测到公网 IPv6，已使用 IPv4)${C_RESET}"
+      echo -e "  ${C_DIM}(未检测到公网 IPv6，仅使用 IPv4)${C_RESET}"
     fi
+  elif is_ipv6 "$ip6"; then
+    echo -e "  地址(仅)   : ${C_GREEN}${ip6}${C_RESET}  ${C_DIM}[IPv6 · 本机没有公网 IPv4]${C_RESET}"
+  else
+    echo -e "  ${C_DIM}(未检测到公网 IP，链接将使用 127.0.0.1，请手动改成服务器地址)${C_RESET}"
   fi
 }
 
@@ -552,6 +587,23 @@ svc_exists() {
   systemctl cat "$1" &>/dev/null
 }
 
+# 对服务执行 systemctl 动作并汇报：未安装则跳过（传了 $5 就提示一句），失败必须打印原因（不能静默吞掉）
+svc_action() { # $1=start|stop|restart  $2=unit  $3=成功文案  $4=失败文案  [$5=未安装时的提示]
+  local err line
+  if ! svc_exists "$2"; then
+    [[ -z "${5:-}" ]] || log_warn "$5"
+    return 0
+  fi
+  if err=$(systemctl "$1" "$2" 2>&1); then
+    log_ok "$3"
+  else
+    log_err "$4"
+    if [[ -n "$err" ]]; then
+      while IFS= read -r line; do echo "    $line"; done <<< "$err"
+    fi
+  fi
+}
+
 is_reality_installed() { [[ "$(state_get XRAY_INSTALLED)" == "1" ]]; }
 is_ws_installed()      { [[ "$(state_get XRAY_WS_INSTALLED)" == "1" ]]; }
 is_hy2_installed()     { [[ "$(state_get HY2_INSTALLED)" == "1" ]]; }
@@ -602,7 +654,8 @@ status_extra() {
       ;;
     hy2)
       if is_hy2_installed; then
-        local extra=" :$(state_get HY2_PORT)/udp"
+        local extra
+        extra=" :$(state_get HY2_PORT)/udp"
         [[ "$(state_get HY2_HOP)" == "1" ]] && extra+=" · hop"
         [[ -n "$(state_get HY2_OBFS)" ]] && extra+=" · obfs"
         echo "$extra"
@@ -613,12 +666,15 @@ status_extra() {
 
 port_in_use() {
   local port="$1" proto="${2:-tcp}"
+  # 在 awk 里过滤而不是 "ss | grep -q"：grep 提前退出会让 ss 收到 SIGPIPE，
+  # pipefail 下整条管道判失败，端口会被误判成“未占用”
   if command -v ss &>/dev/null; then
     if [[ "$proto" == "tcp" ]]; then
-      ss -lntn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && return 0
+      ss -lntn 2>/dev/null | awk -v p="$port" '$4 ~ ("[:.]" p "$") { f = 1 } END { exit f ? 0 : 1 }'
     else
-      ss -lnun 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && return 0
+      ss -lnun 2>/dev/null | awk -v p="$port" '$4 ~ ("[:.]" p "$") { f = 1 } END { exit f ? 0 : 1 }'
     fi
+    return $?
   fi
   return 1
 }
@@ -676,7 +732,13 @@ pick_port() {
   echo -e "  ${C_DIM}${label} · ${proto^^} · 推荐随机高位 ${suggested}${C_RESET}" >&2
   while true; do
     port=$(ask "端口（回车采用 ${suggested}）" "$suggested")
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    # 10# 去掉前导零（否则 08443 这种输入既过不了算术运算，也会让 JSON 里的端口变成非法数字）
+    if ! [[ "$port" =~ ^[0-9]{1,5}$ ]]; then
+      log_warn "请输入 1–65535 之间的端口" >&2
+      continue
+    fi
+    port=$(( 10#$port ))
+    if (( port < 1 || port > 65535 )); then
       log_warn "请输入 1–65535 之间的端口" >&2
       continue
     fi
@@ -704,10 +766,22 @@ pick_ws_path() {
   local suggested path
   suggested=$(random_ws_path)
   echo -e "  ${C_DIM}WebSocket 路径 · 随机 ${suggested}${C_RESET}" >&2
-  path=$(ask "路径（回车采用随机）" "$suggested")
-  [[ "$path" == /* ]] || path="/${path}"
-  path=$(echo "$path" | tr -d '[:space:]')
-  printf '%s\n' "$path"
+  while true; do
+    path=$(ask "路径（回车采用随机）" "$suggested")
+    path=$(echo "$path" | tr -d '[:space:]')
+    [[ "$path" == /* ]] || path="/${path}"
+    if [[ "${path#/}" == "" ]]; then
+      log_warn "路径不能为空" >&2
+      continue
+    fi
+    # 只放行 URL 里无需转义的字符：? # & % 等会被客户端/服务端当成分隔符处理，导致握手路径对不上
+    if [[ ! "$path" =~ ^/[A-Za-z0-9._~/-]{1,128}$ ]]; then
+      log_warn "路径只能包含字母、数字和 . _ ~ / - （以 / 开头，最多 128 个字符）" >&2
+      continue
+    fi
+    printf '%s\n' "$path"
+    return 0
+  done
 }
 
 _first_free_port() {
@@ -734,7 +808,12 @@ pick_cf_origin_port() {
   log_tip "CF SSL=Full · 端口 ${CF_HTTPS_ORIGIN_PORTS[*]}"
   while true; do
     p=$(ask "源站端口" "$suggested")
-    if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+    if ! [[ "$p" =~ ^[0-9]{1,5}$ ]]; then
+      log_warn "请输入有效端口" >&2
+      continue
+    fi
+    p=$(( 10#$p ))
+    if (( p < 1 || p > 65535 )); then
       log_warn "请输入有效端口" >&2
       continue
     fi
@@ -756,14 +835,17 @@ pick_cf_origin_port() {
 }
 
 gen_ws_origin_cert() {
-  local cn="${1:-localhost}"
+  local cn="${1:-localhost}" err
   mkdir -p "$XRAY_DIR"
-  openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-    -days 3650 \
-    -keyout "${XRAY_DIR}/ws-origin.key" \
-    -out "${XRAY_DIR}/ws-origin.crt" \
-    -subj "/CN=${cn}" \
-    >/dev/null 2>&1
+  # 失败时不能静默退出（set -e 下只会留下一个没有报错的半成品）
+  if ! err=$(openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+      -days 3650 \
+      -keyout "${XRAY_DIR}/ws-origin.key" \
+      -out "${XRAY_DIR}/ws-origin.crt" \
+      -subj "/CN=${cn}" 2>&1); then
+    log_err "openssl 生成源站证书失败: ${err}"
+    die "无法生成源站 TLS 证书，请检查 openssl 后重试"
+  fi
   chmod 600 "${XRAY_DIR}/ws-origin.key" "${XRAY_DIR}/ws-origin.crt"
   log_ok "源站 TLS 自签证书已生成（CN=${cn} · 配合 CF Full）"
 }
@@ -775,9 +857,12 @@ FW_BACKEND=""
 
 detect_firewall() {
   local quiet="${1:-}"
-  if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  # 用命令替换读完整输出再判断：pipefail 下 "cmd | grep -q" 一旦 grep 提前退出，
+  # 上游会收到 SIGPIPE 让整条管道判失败，把有防火墙的机器误判成“无”。
+  # ufw 固定用 C locale，避免中文系统输出“状态：激活”导致匹配不上
+  if command -v ufw &>/dev/null && [[ "$(LC_ALL=C ufw status 2>/dev/null)" == *"Status: active"* ]]; then
     FW_BACKEND="ufw"
-  elif command -v nft &>/dev/null && nft list ruleset 2>/dev/null | grep -q .; then
+  elif command -v nft &>/dev/null && [[ -n "$(nft list ruleset 2>/dev/null)" ]]; then
     FW_BACKEND="nft"
   elif command -v iptables &>/dev/null; then
     FW_BACKEND="iptables"
@@ -787,11 +872,20 @@ detect_firewall() {
   [[ "$quiet" == "quiet" ]] || log_info "防火墙后端: ${FW_BACKEND}"
 }
 
+# nft 的 input 链里是否已有 "<proto> dport <端口或端口段>" 这条规则（参数就是要匹配的规则文本）。
+# 端口段后面必须不是数字，否则 844 会匹配到 8443 的规则
+_nft_has_rule() {
+  local chain
+  chain=$(nft list chain inet vps_proxy_mgr input 2>/dev/null || true)
+  grep -qE "${1}([^0-9]|$)" <<< "$chain"
+}
+
 fw_state_drop() {
   local port="$1" proto="$2"
   local rules new="" r
+  local arr=()
   rules=$(state_get "FW_RULES")
-  IFS=',' read -ra arr <<< "$rules"
+  IFS=',' read -r -a arr <<< "$rules"
   for r in "${arr[@]}"; do
     [[ -z "$r" ]] && continue
     [[ "$r" == "${port}/${proto}" ]] && continue
@@ -800,31 +894,45 @@ fw_state_drop() {
   state_set "FW_RULES" "$new"
 }
 
+# 防火墙操作统一原则：失败只告警、不中断（LXC/OpenVZ 等容器常没有 NET_ADMIN 权限），
+# 并且以“规则确实存在”为准再报告成功，避免放行失败了却显示已放行。
 fw_allow() {
   local port="$1" proto="$2" comment="${3:-vps_proxy_mgr}"
+  local err="" err6="" ok4=0 ok6=0 have6=0
   detect_firewall quiet
   case "$FW_BACKEND" in
     ufw)
-      ufw allow "${port}/${proto}" comment "$comment" >/dev/null 2>&1 || true
-      log_ok "UFW 已放行 ${port}/${proto} (IPv4/IPv6)"
+      if err=$(ufw allow "${port}/${proto}" comment "$comment" 2>&1); then
+        log_ok "UFW 已放行 ${port}/${proto} (IPv4/IPv6)"
+      else
+        log_warn "UFW 放行 ${port}/${proto} 失败：${err}"
+      fi
       ;;
     nft)
       nft list table inet vps_proxy_mgr &>/dev/null || nft add table inet vps_proxy_mgr 2>/dev/null || true
       nft list chain inet vps_proxy_mgr input &>/dev/null || \
         nft 'add chain inet vps_proxy_mgr input { type filter hook input priority -10; policy accept; }' 2>/dev/null || true
-      if ! nft list chain inet vps_proxy_mgr input 2>/dev/null | grep -qE "${proto} dport ${port}"; then
-        nft add rule inet vps_proxy_mgr input "${proto}" dport "${port}" counter accept comment \""${comment}"\" 2>/dev/null || true
+      if ! _nft_has_rule "${proto} dport ${port}"; then
+        err=$(nft add rule inet vps_proxy_mgr input "${proto}" dport "${port}" counter accept comment \""${comment}"\" 2>&1) || true
       fi
-      log_ok "nftables 已放行 ${port}/${proto} (inet 双栈)"
+      if _nft_has_rule "${proto} dport ${port}"; then
+        log_ok "nftables 已放行 ${port}/${proto} (inet 双栈)"
+      else
+        log_warn "nftables 放行 ${port}/${proto} 失败：${err}"
+      fi
       ;;
     iptables)
-      if ! iptables -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; then
-        iptables -I INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT
+      local rule=(-p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT)
+      if ! iptables -C INPUT "${rule[@]}" 2>/dev/null; then
+        err=$(iptables -I INPUT "${rule[@]}" 2>&1) || true
       fi
+      iptables -C INPUT "${rule[@]}" 2>/dev/null && ok4=1
       if command -v ip6tables &>/dev/null; then
-        if ! ip6tables -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; then
-          ip6tables -I INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || true
+        have6=1
+        if ! ip6tables -C INPUT "${rule[@]}" 2>/dev/null; then
+          err6=$(ip6tables -I INPUT "${rule[@]}" 2>&1) || true
         fi
+        ip6tables -C INPUT "${rule[@]}" 2>/dev/null && ok6=1
       fi
       if command -v netfilter-persistent &>/dev/null; then
         netfilter-persistent save >/dev/null 2>&1 || true
@@ -832,7 +940,12 @@ fw_allow() {
         iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
         ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
       fi
-      log_ok "iptables/ip6tables 已放行 ${port}/${proto}"
+      if (( ok4 )); then
+        log_ok "iptables/ip6tables 已放行 ${port}/${proto}"
+      else
+        log_warn "防火墙放行 ${port}/${proto} 失败：${err}（容器环境常见，请确认云安全组已放行）"
+      fi
+      (( have6 && ! ok6 )) && log_warn "ip6tables 放行 ${port}/${proto} 失败：${err6}（IPv6 客户端可能连不上）"
       ;;
     *)
       log_warn "未检测到活动防火墙，请手动放行 ${port}/${proto} (IPv4/IPv6)"
@@ -847,33 +960,43 @@ fw_allow() {
 
 fw_remove() {
   local port="$1" proto="$2" comment="${3:-vps_proxy_mgr}"
+  local rule=(-p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT)
   detect_firewall quiet
   case "$FW_BACKEND" in
     ufw)
-      ufw delete allow "${port}/${proto}" >/dev/null 2>&1 || true
-      log_ok "UFW 已移除 ${port}/${proto}"
+      # 只删带本脚本注释的规则，避免误删用户自己为同一端口加的放行。
+      # status 输出先读进变量再匹配：pipefail 下 "ufw status | grep -q" 可能因 SIGPIPE 被误判成“没有这条规则”
+      local st
+      st=$(LC_ALL=C ufw status 2>/dev/null || true)
+      if grep -qE "^${port}/${proto}[[:space:]].*# *${comment}\$" <<< "$st"; then
+        ufw delete allow "${port}/${proto}" >/dev/null 2>&1 || true
+        log_ok "UFW 已移除 ${port}/${proto}"
+      else
+        log_tip "UFW 中没有本脚本创建的 ${port}/${proto} 规则，无需移除"
+      fi
       ;;
     nft)
-      local handles h
-      handles=$(nft -a list chain inet vps_proxy_mgr input 2>/dev/null \
-        | grep -E "${proto} dport ${port}" \
+      local chain handles h
+      chain=$(nft -a list chain inet vps_proxy_mgr input 2>/dev/null || true)
+      handles=$(grep -E "${proto} dport ${port}([^0-9]|$)" <<< "$chain" \
         | grep -oE 'handle [0-9]+' \
         | awk '{print $2}' || true)
       for h in $handles; do
         nft delete rule inet vps_proxy_mgr input handle "$h" 2>/dev/null || true
       done
-      if ! nft list chain inet vps_proxy_mgr input 2>/dev/null | grep -qE 'dport'; then
+      chain=$(nft list chain inet vps_proxy_mgr input 2>/dev/null || true)
+      if ! grep -qE 'dport' <<< "$chain"; then
         nft delete table inet vps_proxy_mgr 2>/dev/null || true
       fi
       log_ok "nftables 已移除 ${port}/${proto}"
       ;;
     iptables)
-      while iptables -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; do
-        iptables -D INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || break
+      while iptables -C INPUT "${rule[@]}" 2>/dev/null; do
+        iptables -D INPUT "${rule[@]}" 2>/dev/null || break
       done
       if command -v ip6tables &>/dev/null; then
-        while ip6tables -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; do
-          ip6tables -D INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || break
+        while ip6tables -C INPUT "${rule[@]}" 2>/dev/null; do
+          ip6tables -D INPUT "${rule[@]}" 2>/dev/null || break
         done
       fi
       if command -v netfilter-persistent &>/dev/null; then
@@ -887,29 +1010,49 @@ fw_remove() {
 
 fw_allow_udp_range() {
   local start="$1" end="$2" comment="${3:-vps_proxy_mgr_hy2_hop}"
+  local err="" err6="" ok=0
   detect_firewall quiet
   case "$FW_BACKEND" in
     ufw)
-      ufw allow "${start}:${end}/udp" comment "$comment" >/dev/null 2>&1 || true
-      log_ok "UFW 已放行 UDP ${start}-${end}"
+      if err=$(ufw allow "${start}:${end}/udp" comment "$comment" 2>&1); then
+        log_ok "UFW 已放行 UDP ${start}-${end}"
+      else
+        log_warn "UFW 放行 UDP ${start}-${end} 失败：${err}"
+      fi
       ;;
     nft)
       nft list table inet vps_proxy_mgr &>/dev/null || nft add table inet vps_proxy_mgr 2>/dev/null || true
       nft list chain inet vps_proxy_mgr input &>/dev/null || \
         nft 'add chain inet vps_proxy_mgr input { type filter hook input priority -10; policy accept; }' 2>/dev/null || true
-      nft add rule inet vps_proxy_mgr input udp dport "${start}-${end}" counter accept comment \""${comment}"\" 2>/dev/null || true
-      log_ok "nftables 已放行 UDP ${start}-${end}"
+      if ! _nft_has_rule "udp dport ${start}-${end}"; then
+        err=$(nft add rule inet vps_proxy_mgr input udp dport "${start}-${end}" counter accept comment \""${comment}"\" 2>&1) || true
+      fi
+      if _nft_has_rule "udp dport ${start}-${end}"; then
+        log_ok "nftables 已放行 UDP ${start}-${end}"
+      else
+        log_warn "nftables 放行 UDP ${start}-${end} 失败：${err}"
+      fi
       ;;
     iptables)
-      if ! iptables -C INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; then
-        iptables -I INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT
+      local rule=(-p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT)
+      if ! iptables -C INPUT "${rule[@]}" 2>/dev/null; then
+        err=$(iptables -I INPUT "${rule[@]}" 2>&1) || true
       fi
+      iptables -C INPUT "${rule[@]}" 2>/dev/null && ok=1
       if command -v ip6tables &>/dev/null; then
-        if ! ip6tables -C INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; then
-          ip6tables -I INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || true
+        if ! ip6tables -C INPUT "${rule[@]}" 2>/dev/null; then
+          err6=$(ip6tables -I INPUT "${rule[@]}" 2>&1) || true
+        fi
+        # 复核：IPv6 侧没写进去时要看得见（否则 IPv6 客户端只有主端口能通）
+        if ! ip6tables -C INPUT "${rule[@]}" 2>/dev/null; then
+          log_warn "ip6tables 放行 UDP ${start}-${end} 失败：${err6}（IPv6 客户端的端口跳跃可能不通）"
         fi
       fi
-      log_ok "iptables 已放行 UDP ${start}-${end}"
+      if (( ok )); then
+        log_ok "iptables 已放行 UDP ${start}-${end}"
+      else
+        log_warn "防火墙放行 UDP ${start}-${end} 失败：${err}"
+      fi
       ;;
     *) log_warn "请手动放行 UDP ${start}-${end}" ;;
   esac
@@ -922,27 +1065,33 @@ fw_allow_udp_range() {
 
 fw_remove_udp_range() {
   local start="$1" end="$2" comment="${3:-vps_proxy_mgr_hy2_hop}"
+  local rule=(-p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT)
   detect_firewall quiet
   case "$FW_BACKEND" in
     ufw)
-      ufw delete allow "${start}:${end}/udp" >/dev/null 2>&1 || true
+      local st
+      st=$(LC_ALL=C ufw status 2>/dev/null || true)
+      if grep -qE "^${start}:${end}/udp[[:space:]].*# *${comment}\$" <<< "$st"; then
+        ufw delete allow "${start}:${end}/udp" >/dev/null 2>&1 || true
+        log_ok "UFW 已移除 UDP ${start}-${end}"
+      fi
       ;;
     nft)
-      local handles h
-      handles=$(nft -a list chain inet vps_proxy_mgr input 2>/dev/null \
-        | grep -E "udp dport ${start}-${end}|dport \\{ ${start}" \
+      local chain handles h
+      chain=$(nft -a list chain inet vps_proxy_mgr input 2>/dev/null || true)
+      handles=$(grep -E "udp dport ${start}-${end}([^0-9]|$)|dport \\{ ${start}" <<< "$chain" \
         | grep -oE 'handle [0-9]+' | awk '{print $2}' || true)
       for h in $handles; do
         nft delete rule inet vps_proxy_mgr input handle "$h" 2>/dev/null || true
       done
       ;;
     iptables)
-      while iptables -C INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; do
-        iptables -D INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || break
+      while iptables -C INPUT "${rule[@]}" 2>/dev/null; do
+        iptables -D INPUT "${rule[@]}" 2>/dev/null || break
       done
       if command -v ip6tables &>/dev/null; then
-        while ip6tables -C INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; do
-          ip6tables -D INPUT -p udp --dport "${start}:${end}" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || break
+        while ip6tables -C INPUT "${rule[@]}" 2>/dev/null; do
+          ip6tables -D INPUT "${rule[@]}" 2>/dev/null || break
         done
       fi
       ;;
@@ -951,8 +1100,9 @@ fw_remove_udp_range() {
 
 fw_remove_all_recorded() {
   local rules port proto r start end
+  local arr=()
   rules=$(state_get "FW_RULES")
-  IFS=',' read -ra arr <<< "$rules"
+  IFS=',' read -r -a arr <<< "$rules"
   for r in "${arr[@]}"; do
     [[ -z "$r" ]] && continue
     if [[ "$r" == range:* ]]; then
@@ -982,6 +1132,7 @@ fw_remove_all_recorded() {
 #-------------------------------------------------------------------------------
 #  并发测速挑最低延迟 SNI（更稳）
 #-------------------------------------------------------------------------------
+# 测量单次 TLS 握手延迟（毫秒）；失败返回 1
 measure_sni_rtt_ms() {
   local sni="$1"
   local t="${SNI_PROBE_TIMEOUT}"
@@ -1017,6 +1168,7 @@ measure_sni_rtt_ms() {
   return 0
 }
 
+# 并发探测多个候选 SNI，挑出握手延迟最低的域名
 pick_sni() {
   local cached candidate workdir results_dir rtt pid winner="" best_rtt=999999
   local -a shuffled=() pids=()
@@ -1041,6 +1193,7 @@ pick_sni() {
   for candidate in "${shuffled[@]}"; do
     [[ "$candidate" =~ (cloudflare|microsoft|bing|azure|office|live\.com|msn\.com|windows|xbox) ]] && continue
 
+    # 凑够足够多的可用样本后即可停止派生新子进程
     sampled=$(find "$results_dir" -type f 2>/dev/null | wc -l | tr -d '[:space:]')
     if [[ "$sampled" =~ ^[0-9]+$ ]] && (( sampled >= SNI_TARGET_SAMPLES )); then
       break
@@ -1061,6 +1214,7 @@ pick_sni() {
     fi
   done
 
+  # 等待并发探测收尾（最多等待超时时间 + 1s）
   local waited=0
   local max_wait=$(( SNI_PROBE_TIMEOUT + 1 ))
   while (( waited < max_wait * 4 )); do
@@ -1081,6 +1235,7 @@ pick_sni() {
   done
   wait 2>/dev/null || true
 
+  # 汇总所有测速结果并挑选最低延迟
   if compgen -G "${results_dir}/*" >/dev/null 2>&1; then
     while read -r rtt host_sni; do
       [[ -z "$rtt" || -z "$host_sni" ]] && continue
@@ -1157,12 +1312,13 @@ download() {
   [[ "$quiet" != "1" ]] && log_info "拉取 ${url##*/} ← ${host}"
   rm -f "$dest" 2>/dev/null || true
 
+  # curl 失败时 -w 仍会打印已拿到的状态码再以非零退出，所以失败统一记为 000，避免拼出 "200000" 这类值
   code=$(curl -L --retry 1 --retry-delay 1 \
       --connect-timeout "$DL_CONNECT_TIMEOUT" \
       --max-time "$DL_MAX_TIME" \
       --speed-time "$DL_SPEED_TIME" --speed-limit "$DL_SPEED_LIMIT" \
       -A "Mozilla/5.0 (compatible; vps-proxy-mgr/${SCRIPT_VERSION})" \
-      -o "$dest" -w '%{http_code}' "$url" 2>/dev/null || echo "000")
+      -o "$dest" -w '%{http_code}' "$url" 2>/dev/null) || code="000"
 
   if [[ "$code" == "200" || "$code" == "206" ]] && _dl_looks_valid "$dest" "$min_bytes"; then
     return 0
@@ -1213,43 +1369,47 @@ github_release_urls() {
   done < <(_mirror_prefixes)
 }
 
+_release_tag_ok() {
+  local kind="$1" x="$2"
+  case "$kind" in
+    xray) is_xray_release_tag "$x" ;;
+    hy2)  is_hy2_release_tag "$x" ;;
+    *)    sanitize_release_tag "$x" >/dev/null ;;
+  esac
+}
+
 github_latest_tag() {
   local api="$1" cache_key="$2" fallback="$3" kind="${4:-any}"
-  local ver mirror clean body p
-
-  _tag_ok() {
-    local x="$1"
-    case "$kind" in
-      xray) is_xray_release_tag "$x" ;;
-      hy2)  is_hy2_release_tag "$x" ;;
-      *)    sanitize_release_tag "$x" >/dev/null ;;
-    esac
-  }
+  local ver mirror clean body fast=""
 
   ver=$(cache_get "$cache_key" "$VER_CACHE_TTL" 2>/dev/null || true)
-  if clean=$(sanitize_release_tag "$ver") && _tag_ok "$clean"; then
+  if clean=$(sanitize_release_tag "$ver") && _release_tag_ok "$kind" "$clean"; then
     printf '%s\n' "$clean"
     return 0
   fi
   rm -f "${CACHE_DIR}/${cache_key}" 2>/dev/null || true
 
-  while IFS= read -r p; do
-    mirror="${p}${api}"
+  # GitHub 镜像站基本不代理 api.github.com，逐个试只会在网络不通时白等；
+  # 这里只查直连 + 本会话已验证可用的镜像，查不到就用回退版本号
+  local -a api_prefixes=("")
+  fast=$(cache_get "fast_gh_prefix" 1800 2>/dev/null || true)
+  [[ -n "$fast" ]] && api_prefixes=("$fast" "")
+  for mirror in "${api_prefixes[@]}"; do
     body=$(curl -fsSL --connect-timeout 6 --max-time 12 \
       -A "Mozilla/5.0 (compatible; vps-proxy-mgr/${SCRIPT_VERSION})" \
       -H "Accept: application/vnd.github+json" \
-      "$mirror" 2>/dev/null || true)
+      "${mirror}${api}" 2>/dev/null || true)
     ver=$(printf '%s' "$body" | jq -r '.tag_name // empty' 2>/dev/null || true)
     if [[ -z "$ver" ]]; then
       ver=$(printf '%s' "$body" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 \
         | sed -E 's/.*"([^"]+)"[[:space:]]*$/\1/' || true)
     fi
-    if clean=$(sanitize_release_tag "$ver") && _tag_ok "$clean"; then
+    if clean=$(sanitize_release_tag "$ver") && _release_tag_ok "$kind" "$clean"; then
       cache_set "$cache_key" "$clean"
       printf '%s\n' "$clean"
       return 0
     fi
-  done < <(_mirror_prefixes)
+  done
 
   log_warn "版本 API 不可用，使用回退版本 ${fallback}"
   printf '%s\n' "$fallback"
@@ -1383,7 +1543,7 @@ EOF
   _sysctl_apply_file "$SYSCTL_FILE"
 
   local iface
-  iface=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}' || true)
+  iface=$(_default_iface)
   if [[ -n "$iface" ]] && command -v ethtool &>/dev/null; then
     ethtool -K "$iface" gro on gso on tso on 2>/dev/null || true
   fi
@@ -1444,7 +1604,6 @@ uninstall_tg_accel() {
 #-------------------------------------------------------------------------------
 install_xray_binary() {
   if [[ -x "$XRAY_BIN" ]] && "$XRAY_BIN" version &>/dev/null; then
-    mkdir -p "$XRAY_DIR"
     log_ok "Xray 核心已存在"
     return 0
   fi
@@ -1457,7 +1616,7 @@ install_xray_binary() {
     arm64) asset_name="Xray-linux-arm64-v8a.zip" ;;
   esac
 
-  rm -f "${CACHE_DIR}/xray_ver" 2>/dev/null || true
+  # 版本号走 github_latest_tag 自带的 1 小时缓存，不在这里强制失效（每次都打 API 既慢又容易触发限流）
   ver=$(github_latest_tag "$XRAY_GITHUB_API" "xray_ver" "${XRAY_FALLBACK_TAGS[0]}" "xray")
   clean=$(sanitize_release_tag "$ver" || true)
   if [[ -n "$clean" ]] && is_xray_release_tag "$clean"; then
@@ -1472,7 +1631,7 @@ install_xray_binary() {
   done
 
   tmp=$(mktemp -d)
-  if ! download_github_release "${tmp}/xray.zip" 500000 "XTLS/Xray-core" "$asset_name" "${try_tags[@]}"; then
+  if ! download_github_release "${tmp}/xray.zip" 500000 "$XRAY_REPO" "$asset_name" "${try_tags[@]}"; then
     rm -rf "$tmp"
     log_err "Xray 下载失败"
     log_tip "手动: 下载 ${asset_name} → 解压后 install -m 755 xray ${XRAY_BIN}"
@@ -1487,8 +1646,6 @@ install_xray_binary() {
     rm -rf "$tmp"
     die "Xray 压缩包损坏或非合法 zip"
   fi
-
-  mkdir -p "$BIN_DIR" "$XRAY_DIR"
   install -m 755 "$found" "$XRAY_BIN"
   [[ -f "${tmp}/out/geoip.dat" ]] && install -m 644 "${tmp}/out/geoip.dat" "${XRAY_DIR}/geoip.dat"
   [[ -f "${tmp}/out/geosite.dat" ]] && install -m 644 "${tmp}/out/geosite.dat" "${XRAY_DIR}/geosite.dat"
@@ -1630,7 +1787,6 @@ EOF
     return 0
   fi
 
-  mkdir -p "$XRAY_DIR" "$LOG_DIR"
   cat > "${XRAY_DIR}/config.json" <<EOF
 {
   "log": {
@@ -1700,14 +1856,16 @@ EOF
     fi
   fi
 
-  systemctl daemon-reload
-  systemctl enable --now "$XRAY_SVC"
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable "$XRAY_SVC" >/dev/null 2>&1 || log_warn "设置 Xray 开机自启失败（不影响本次运行）"
+  # 必须用 restart：服务已在运行时 enable --now 不会做任何事，新写入的配置（比如后来加装的 WS 入站）就不会被加载
+  systemctl restart "$XRAY_SVC" 2>/dev/null || true
   sleep 1
   if svc_active "$XRAY_SVC"; then
     log_ok "Xray 服务已启动 (${XRAY_SVC})"
   else
     log_err "Xray 服务启动失败，最近日志："
-    journalctl -u "$XRAY_SVC" -n 30 --no-pager || true
+    journalctl -u "$XRAY_SVC" -n 30 --no-pager 2>/dev/null || true
     die "请检查配置后重试"
   fi
 }
@@ -1819,8 +1977,10 @@ install_vless_ws() {
     host=$(ask "域名 Host/SNI（如 yx.example.com）" "")
   fi
   host=$(echo "$host" | tr -d '[:space:]')
-  while [[ -z "$host" ]] || is_ipv4 "$host" || is_ipv6 "$host"; do
-    log_warn "请填写有效的 Cloudflare 橙云域名（不能是 IP）"
+  # 只接受纯域名：带协议/路径/端口或 IP 的输入会让 Xray 配置与分享链接一起出错
+  while [[ -z "$host" ]] || is_ipv4 "$host" || is_ipv6 "$host" \
+        || ! [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || [[ "$host" != *.* ]]; do
+    log_warn "请填写有效的 Cloudflare 橙云域名（如 yx.example.com；不能是 IP，也不要带 https:// 或路径）"
     host=$(ask "域名 Host/SNI" "")
     host=$(echo "$host" | tr -d '[:space:]')
   done
@@ -1884,7 +2044,6 @@ uninstall_vless_ws() {
 #-------------------------------------------------------------------------------
 install_hy2_binary() {
   if [[ -x "$HY2_BIN" ]] && "$HY2_BIN" version &>/dev/null; then
-    mkdir -p "$HY2_DIR"
     log_ok "Hysteria2 核心已存在"
     return 0
   fi
@@ -1897,7 +2056,6 @@ install_hy2_binary() {
     arm64) asset_name="hysteria-linux-arm64" ;;
   esac
 
-  rm -f "${CACHE_DIR}/hy2_ver" 2>/dev/null || true
   ver=$(github_latest_tag "$HY2_GITHUB_API" "hy2_ver" "${HY2_FALLBACK_TAGS[0]}" "hy2")
   clean=$(sanitize_release_tag "$ver" || true)
   if [[ -n "$clean" ]]; then
@@ -1916,13 +2074,12 @@ install_hy2_binary() {
   done
 
   tmp=$(mktemp -d)
-  if ! download_github_release "${tmp}/hy2" 2000000 "apernet/hysteria" "$asset_name" "${try_tags[@]}"; then
+  if ! download_github_release "${tmp}/hy2" 2000000 "$HY2_REPO" "$asset_name" "${try_tags[@]}"; then
     rm -rf "$tmp"
     log_err "Hysteria2 下载失败"
     log_tip "手动下载 ${asset_name} → ${HY2_BIN}"
     die "请检查网络后重试"
   fi
-  mkdir -p "$BIN_DIR" "$HY2_DIR"
   install -m 755 "${tmp}/hy2" "$HY2_BIN"
   rm -rf "$tmp"
   chmod +x "$HY2_BIN"
@@ -1931,16 +2088,17 @@ install_hy2_binary() {
 
 gen_hy2_cert() {
   local pool=("fonts.gstatic.com" "ajax.googleapis.com" "static.hdslb.com" "res.wx.qq.com" "secure.gravatar.com" "releases.ubuntu.com")
-  local masq_host
+  local masq_host err
   masq_host="${pool[$((RANDOM % ${#pool[@]}))]}"
-  mkdir -p "$HY2_DIR"
   log_info "生成自签 TLS 证书 + 伪装站点 CN=${masq_host}"
-  openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  if ! err=$(openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 3650 \
     -keyout "${HY2_DIR}/server.key" \
     -out "${HY2_DIR}/server.crt" \
-    -subj "/CN=${masq_host}" \
-    >/dev/null 2>&1
+    -subj "/CN=${masq_host}" 2>&1); then
+    log_err "openssl 生成 Hysteria2 自签证书失败: ${err}"
+    die "无法生成 Hysteria2 TLS 证书，请检查 openssl 后重试"
+  fi
   chmod 600 "${HY2_DIR}/server.key" "${HY2_DIR}/server.crt"
   state_set "HY2_MASQ" "https://${masq_host}"
 }
@@ -1964,31 +2122,109 @@ random_hop_range() {
   echo "30000-32000"
 }
 
+# 端口跳跃 NAT 规则（PREROUTING 之后的部分）。以 %q 形式输出，可直接拼进命令行；
+# 脚本自身和开机恢复脚本共用这一份定义，避免两处写法不一致。
+_hy2_nat_rule() {
+  local main_port="$1" hop_start="$2" hop_end="$3"
+  printf '%q ' -p udp --dport "${hop_start}:${hop_end}" \
+    -m comment --comment "vps_proxy_mgr_hy2_hop" -j REDIRECT --to-ports "$main_port"
+}
+
+# <bin> <op(-C|-A|-D)> <main_port> <hop_start> <hop_end>
+_hy2_nat_op() {
+  local bin="$1" op="$2" main_port="$3" hop_start="$4" hop_end="$5"
+  local args=()
+  read -r -a args <<< "$(_hy2_nat_rule "$main_port" "$hop_start" "$hop_end")"
+  "$bin" -t nat "$op" PREROUTING "${args[@]}" 2>/dev/null
+}
+
+# 确保 NAT 规则存在，并用 -C 复核。结果写入 HY2_NAT_V4 / HY2_NAT_V6（ok|fail|skip）。
+# 返回 0 表示至少一个地址族可用；容器/受限内核里写 NAT 会失败，这种情况下不能开跳跃。
+_hy2_nat_ensure() {
+  local main_port="$1" hop_start="$2" hop_end="$3"
+  HY2_NAT_V4="skip"
+  HY2_NAT_V6="skip"
+  if command -v iptables &>/dev/null; then
+    _hy2_nat_op iptables -C "$main_port" "$hop_start" "$hop_end" \
+      || _hy2_nat_op iptables -A "$main_port" "$hop_start" "$hop_end" || true
+    if _hy2_nat_op iptables -C "$main_port" "$hop_start" "$hop_end"; then HY2_NAT_V4="ok"; else HY2_NAT_V4="fail"; fi
+  fi
+  if command -v ip6tables &>/dev/null; then
+    _hy2_nat_op ip6tables -C "$main_port" "$hop_start" "$hop_end" \
+      || _hy2_nat_op ip6tables -A "$main_port" "$hop_start" "$hop_end" || true
+    if _hy2_nat_op ip6tables -C "$main_port" "$hop_start" "$hop_end"; then HY2_NAT_V6="ok"; else HY2_NAT_V6="fail"; fi
+  fi
+  [[ "$HY2_NAT_V4" == "ok" || "$HY2_NAT_V6" == "ok" ]]
+}
+
+# NAT 规则不会随服务自启而恢复：生成幂等的恢复脚本 + 开机一次性服务，重启后端口跳跃仍然有效
+write_hy2_hop_boot_files() {
+  local main_port="$1" hop_start="$2" hop_end="$3" rule
+  rule=$(_hy2_nat_rule "$main_port" "$hop_start" "$hop_end")
+  rule="${rule% }"
+  mkdir -p "$HY2_DIR"
+  cat > "$HY2_HOP_BOOT_SH" <<EOF
+#!/usr/bin/env bash
+# Generated by vps_proxy_mgr v${SCRIPT_VERSION} — 开机恢复 Hysteria2 端口跳跃 NAT 规则
+# 主端口 UDP ${main_port} · 跳跃段 UDP ${hop_start}-${hop_end}
+set -u
+rule="${rule}"
+for bin in iptables ip6tables; do
+  command -v "\$bin" >/dev/null 2>&1 || continue
+  "\$bin" -t nat -C PREROUTING \${rule} 2>/dev/null && continue
+  "\$bin" -t nat -A PREROUTING \${rule} 2>/dev/null \\
+    || echo "hy2-hop-rules: \$bin 无法恢复端口跳跃 NAT 规则" >&2
+done
+exit 0
+EOF
+  chmod 700 "$HY2_HOP_BOOT_SH"
+
+  cat > "/etc/systemd/system/${HY2_HOP_SVC}" <<EOF
+[Unit]
+Description=VPS Proxy Manager - Hysteria2 port hopping NAT rules
+After=network-online.target
+Wants=network-online.target
+Before=${HY2_SVC}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${HY2_HOP_BOOT_SH}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable "$HY2_HOP_SVC" >/dev/null 2>&1 \
+    || log_warn "端口跳跃规则的开机自启设置失败（重启后需重新安装一次 Hysteria2 才能恢复跳跃）"
+}
+
 setup_hy2_port_hop() {
   local main_port="$1" hop_start="$2" hop_end="$3"
   local cmt="vps_proxy_mgr_hy2_hop"
 
-  if command -v iptables &>/dev/null; then
-    while iptables -t nat -C PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null; do
-      iptables -t nat -D PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null || break
-    done
-    iptables -t nat -A PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null || true
-  fi
-  if command -v ip6tables &>/dev/null; then
-    while ip6tables -t nat -C PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null; do
-      ip6tables -t nat -D PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null || break
-    done
-    ip6tables -t nat -A PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null || true
+  log_info "配置端口跳跃 NAT：UDP ${hop_start}-${hop_end} → UDP ${main_port}"
+  if ! _hy2_nat_ensure "$main_port" "$hop_start" "$hop_end"; then
+    log_err "端口跳跃 NAT 规则未能生效（IPv4: ${HY2_NAT_V4} / IPv6: ${HY2_NAT_V6}）"
+    log_tip "LXC/OpenVZ 等容器通常没有 NAT 权限；仅用主端口同样可以正常使用"
+    return 1
   fi
   if command -v netfilter-persistent &>/dev/null; then
     netfilter-persistent save >/dev/null 2>&1 || true
   fi
-
+  write_hy2_hop_boot_files "$main_port" "$hop_start" "$hop_end"
   fw_allow_udp_range "$hop_start" "$hop_end" "$cmt"
+
   state_set "HY2_HOP" "1"
   state_set "HY2_HOP_START" "$hop_start"
   state_set "HY2_HOP_END" "$hop_end"
+  # 哪个地址族的 NAT 真正可用，就只给哪个地址族的链接加 mport
+  if [[ "$HY2_NAT_V4" == "ok" ]]; then state_set "HY2_HOP_V4" "1"; else state_set "HY2_HOP_V4" "0"; fi
+  if [[ "$HY2_NAT_V6" == "ok" ]]; then state_set "HY2_HOP_V6" "1"; else state_set "HY2_HOP_V6" "0"; fi
   log_ok "端口跳跃已启用: UDP ${hop_start}-${hop_end} → ${main_port}"
+  [[ "$HY2_NAT_V4" == "ok" ]] || log_warn "IPv4 侧端口跳跃 NAT 未生效：IPv4 链接将只使用主端口 UDP ${main_port}"
+  [[ "$HY2_NAT_V6" == "ok" ]] || log_warn "IPv6 侧端口跳跃 NAT 未生效：IPv6 链接将只使用主端口 UDP ${main_port}"
+  return 0
 }
 
 remove_hy2_port_hop() {
@@ -1996,20 +2232,32 @@ remove_hy2_port_hop() {
   main_port=$(state_get "HY2_PORT")
   hop_start=$(state_get "HY2_HOP_START")
   hop_end=$(state_get "HY2_HOP_END")
+
+  # 开机恢复用的服务与脚本一并清掉（先 stop：oneshot + RemainAfterExit 的单元停掉后才算真正结束）
+  if svc_exists "$HY2_HOP_SVC"; then
+    systemctl stop "$HY2_HOP_SVC" 2>/dev/null || true
+    systemctl disable "$HY2_HOP_SVC" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${HY2_HOP_SVC}"
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  rm -f "$HY2_HOP_BOOT_SH" 2>/dev/null || true
+
   if [[ -z "$hop_start" || -z "$hop_end" ]]; then
     [[ "${PURGING:-0}" != "1" ]] && state_set "HY2_HOP" "0"
     return 0
   fi
 
-  if command -v iptables &>/dev/null && [[ -n "$main_port" ]]; then
-    while iptables -t nat -C PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null; do
-      iptables -t nat -D PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null || break
-    done
-  fi
-  if command -v ip6tables &>/dev/null && [[ -n "$main_port" ]]; then
-    while ip6tables -t nat -C PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null; do
-      ip6tables -t nat -D PREROUTING -p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$cmt" -j REDIRECT --to-ports "$main_port" 2>/dev/null || break
-    done
+  if [[ -n "$main_port" ]]; then
+    if command -v iptables &>/dev/null; then
+      while _hy2_nat_op iptables -C "$main_port" "$hop_start" "$hop_end"; do
+        _hy2_nat_op iptables -D "$main_port" "$hop_start" "$hop_end" || break
+      done
+    fi
+    if command -v ip6tables &>/dev/null; then
+      while _hy2_nat_op ip6tables -C "$main_port" "$hop_start" "$hop_end"; do
+        _hy2_nat_op ip6tables -D "$main_port" "$hop_start" "$hop_end" || break
+      done
+    fi
   fi
 
   fw_remove_udp_range "$hop_start" "$hop_end" "$cmt" || true
@@ -2022,6 +2270,8 @@ remove_hy2_port_hop() {
     state_set "HY2_HOP" "0"
     state_set "HY2_HOP_START" ""
     state_set "HY2_HOP_END" ""
+    state_set "HY2_HOP_V4" ""
+    state_set "HY2_HOP_V6" ""
   fi
   log_ok "端口跳跃规则已移除"
 }
@@ -2032,13 +2282,13 @@ write_hy2_config() {
   local sw_init sw_max cw_init cw_max streams
   local obfs_pass obfs_block=""
 
-  mkdir -p "$HY2_DIR"
   password=$(state_get "HY2_PASSWORD")
   if [[ -z "$password" ]]; then
     password=$(rand_password 24)
     state_set "HY2_PASSWORD" "$password"
   fi
 
+  # Hy2 默认自动生成 Salamander 混淆密码（若已存在则沿用）
   obfs_pass=$(state_get "HY2_OBFS")
   if [[ -z "$obfs_pass" ]]; then
     obfs_pass=$(rand_password 20)
@@ -2164,14 +2414,15 @@ TimeoutStopSec=10
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now "$HY2_SVC"
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable "$HY2_SVC" >/dev/null 2>&1 || log_warn "设置 Hysteria2 开机自启失败（不影响本次运行）"
+  systemctl restart "$HY2_SVC" 2>/dev/null || true
   sleep 1
   if svc_active "$HY2_SVC"; then
     log_ok "Hysteria2 服务已启动 (${HY2_SVC})"
   else
     log_err "Hysteria2 启动失败，最近日志："
-    journalctl -u "$HY2_SVC" -n 30 --no-pager || true
+    journalctl -u "$HY2_SVC" -n 30 --no-pager 2>/dev/null || true
     die "请检查 Hysteria2 配置后重试"
   fi
 }
@@ -2203,12 +2454,18 @@ install_hysteria2() {
   log_step "1/4 · 配置端口、Salamander 混淆与端口跳跃"
   port=$(pick_port "udp" "Hysteria2 主端口")
 
+  # 默认自动生成 Salamander 混淆密码，允许用户回车采用或自定义
   default_obfs=$(state_get "HY2_OBFS")
   [[ -z "$default_obfs" ]] && default_obfs=$(rand_password 20)
   custom_obfs=$(ask "Salamander 混淆密码（默认自动生成，直接回车采用）" "$default_obfs")
   custom_obfs=$(echo "$custom_obfs" | tr -d '[:space:]')
   if [[ -z "$custom_obfs" ]]; then
     custom_obfs=$(rand_password 20)
+  elif [[ "$custom_obfs" != "$default_obfs" && ! "$custom_obfs" =~ ^[A-Za-z0-9._~-]{8,64}$ ]]; then
+    # 引号、冒号、井号之类会破坏 YAML（服务直接起不来），也会让分享链接解析出错；太短则混淆形同虚设。
+    # 沿用原密码时不校验，兼容旧安装
+    log_warn "混淆密码只能使用字母、数字和 . _ ~ -（8–64 位），已改用默认值"
+    custom_obfs="$default_obfs"
   fi
   state_set "HY2_OBFS" "$custom_obfs"
   log_ok "Salamander 混淆密码已就绪（默认自动生成）"
@@ -2218,8 +2475,8 @@ install_hysteria2() {
     hop_range=$(random_hop_range "$port")
     hop_range=$(ask "跳跃端口段 start-end" "$hop_range")
     if [[ "$hop_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-      hop_start="${BASH_REMATCH[1]}"
-      hop_end="${BASH_REMATCH[2]}"
+      hop_start=$(( 10#${BASH_REMATCH[1]} ))
+      hop_end=$(( 10#${BASH_REMATCH[2]} ))
       if (( hop_start >= hop_end || hop_start < 1 || hop_end > 65535 )); then
         log_warn "端口段无效，已跳过端口跳跃"
         hop_on="0"
@@ -2240,12 +2497,17 @@ install_hysteria2() {
   log_step "3/4 · 生成配置、放行端口与应用内核优化"
   write_hy2_config "$port"
   fw_allow "$port" "udp" "vps_proxy_mgr_hy2"
-  if [[ "$hop_on" == "1" ]]; then
-    setup_hy2_port_hop "$port" "$hop_start" "$hop_end"
-  else
+  if [[ "$hop_on" == "1" ]] && ! setup_hy2_port_hop "$port" "$hop_start" "$hop_end"; then
+    # NAT 没生效就不能在链接里宣告跳跃段：客户端会往没有转发的端口发包，表现为“能导入但连不上”
+    hop_on="0"
+    log_warn "已关闭端口跳跃，Hysteria2 仍可通过主端口 UDP ${port} 正常使用"
+  fi
+  if [[ "$hop_on" != "1" ]]; then
     state_set "HY2_HOP" "0"
     state_set "HY2_HOP_START" ""
     state_set "HY2_HOP_END" ""
+    state_set "HY2_HOP_V4" ""
+    state_set "HY2_HOP_V6" ""
   fi
   ensure_tg_accel
   state_set "HY2_INSTALLED" "1"
@@ -2268,7 +2530,7 @@ uninstall_hysteria2() {
     systemctl stop "$HY2_SVC" 2>/dev/null || true
     systemctl disable "$HY2_SVC" 2>/dev/null || true
     rm -f "/etc/systemd/system/${HY2_SVC}"
-    systemctl daemon-reload
+    systemctl daemon-reload 2>/dev/null || true
   fi
   [[ -n "$port" ]] && fw_remove "$port" "udp" "vps_proxy_mgr_hy2" || true
   rm -f "$HY2_BIN"
@@ -2283,6 +2545,8 @@ uninstall_hysteria2() {
   state_set "HY2_HOP" "0"
   state_set "HY2_HOP_START" ""
   state_set "HY2_HOP_END" ""
+  state_set "HY2_HOP_V4" ""
+  state_set "HY2_HOP_V6" ""
   cleanup_tg_if_idle
   log_ok "Hysteria2 已卸载"
 }
@@ -2314,6 +2578,11 @@ purge_all_script_artifacts() {
     systemctl disable "$HY2_SVC" 2>/dev/null || true
     rm -f "/etc/systemd/system/${HY2_SVC}"
   fi
+  if svc_exists "$HY2_HOP_SVC"; then
+    systemctl stop "$HY2_HOP_SVC" 2>/dev/null || true
+    systemctl disable "$HY2_HOP_SVC" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${HY2_HOP_SVC}"
+  fi
   systemctl daemon-reload 2>/dev/null || true
   rm -f "$XRAY_BIN" "$HY2_BIN"
   if [[ -f "$SYSCTL_FILE" ]]; then
@@ -2326,19 +2595,29 @@ purge_all_script_artifacts() {
 }
 
 #-------------------------------------------------------------------------------
-#  客户端分享链接、二维码与诊断（适配 Throne PC 与 husi Android）
+#  客户端分享链接、二维码与诊断
 #-------------------------------------------------------------------------------
 urlencode() {
-  local s="$1"
+  local s="$1" mode="${2:-}" out=""
+  # 第二个参数传 keep-slash 时保留 /（WebSocket 路径用）：NekoBox / v2rayN 解析查询参数时
+  # 都会做百分号解码，而少数客户端不解码，保留 / 对两边都兼容
   if command -v jq &>/dev/null; then
-    jq -rn --arg s "$s" '$s|@uri' 2>/dev/null && return 0
+    out=$(jq -rn --arg s "$s" '$s|@uri' 2>/dev/null) || out=""
   fi
-  local i c out="" hex
+  if [[ -n "$out" ]]; then
+    [[ "$mode" == "keep-slash" ]] && out="${out//%2F//}"
+    echo "$out"
+    return 0
+  fi
+  local i c hex
   local LC_ALL=C
   for (( i=0; i<${#s}; i++ )); do
     c="${s:i:1}"
     case "$c" in
       [a-zA-Z0-9.~_-]) out+="$c" ;;
+      /)
+        if [[ "$mode" == "keep-slash" ]]; then out+="$c"; else out+="%2F"; fi
+        ;;
       *)
         printf -v hex '%%%02X' "'${c}"
         out+="${hex}"
@@ -2353,7 +2632,8 @@ share_write_header() {
   mkdir -p "$SHARE_DIR"
   {
     echo "# VPS Proxy Manager v${SCRIPT_VERSION} · $(date '+%F %T %z')"
-    echo "# 适配 Throne (PC) 与 husi (Android) · chmod 600"
+    echo "# 完整导入链接 · chmod 600 · 卸载协议时自动更新/清理"
+    echo "# 可直接从文件导入 NekoBox（PC/安卓）或 v2rayN；以 # 开头的行会被客户端忽略"
     echo "# sudo cat ${SHARE_LINKS}"
     echo
   } > "$SHARE_LINKS"
@@ -2380,6 +2660,8 @@ share_flush_notice() {
   fi
 }
 
+# 重写分享文件。与屏幕展示走同一套 build_*_link + share_addrs，
+# 保证“卸载某个协议”之后其余协议的 IPv4/IPv6 链接一条不少
 refresh_share_file() {
   [[ "${PURGING:-0}" == "1" ]] && return 0
   if ! any_protocol_installed; then
@@ -2387,26 +2669,22 @@ refresh_share_file() {
     return 0
   fi
   share_write_header
+  local addr ip4 host
   if is_reality_installed; then
-    local ip l
-    ip=$(get_public_ip)
-    l=$(build_vless_link "$ip")
-    share_append_link "REALITY" "$l"
+    for addr in $(share_addrs); do
+      share_append_link "REALITY" "$(build_vless_link "$addr")"
+    done
   fi
   if is_ws_installed; then
-    local host l2 l3 ip4
     host=$(state_get "XRAY_WS_HOST")
-    l2=$(build_ws_link "$host")
-    share_append_link "VLESS-WS-CF" "$l2"
     ip4=$(get_public_ipv4 2>/dev/null || true)
-    l3=$(build_ws_link "${ip4:-$host}" "direct")
-    share_append_link "VLESS-WS-direct" "$l3"
+    share_append_link "VLESS-WS-CF" "$(build_ws_link "$host")"
+    share_append_link "VLESS-WS-direct" "$(build_ws_link "${ip4:-$host}" "direct")"
   fi
   if is_hy2_installed; then
-    local ip l
-    ip=$(get_public_ip)
-    l=$(build_hy2_link "$ip")
-    share_append_link "Hysteria2" "$l"
+    for addr in $(share_addrs); do
+      share_append_link "Hysteria2" "$(build_hy2_link "$addr")"
+    done
   fi
   chmod 600 "$SHARE_LINKS" 2>/dev/null || true
 }
@@ -2421,17 +2699,18 @@ build_vless_link() {
   pub=$(state_get "XRAY_PUBKEY")
   sni=$(state_get "XRAY_SNI")
   short_id=$(state_get "XRAY_SHORTID")
+  # 节点名也是二维码内容的一部分，尽量短，二维码才小、才好扫
   if is_ipv6 "$ip"; then
-    tag="REALITY-IPv6-${sni}"
+    tag="REALITY-v6"
   else
-    tag="REALITY-IPv4-${sni}"
+    tag="REALITY-v4"
   fi
   name=$(urlencode "$tag")
   echo "vless://${uuid}@${host}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub}&sid=${short_id}&type=tcp#${name}"
 }
 
 build_hy2_link() {
-  local ip host port pass name tag qs obfs hop_s hop_e masq_url masq_host
+  local ip host port pass name tag qs obfs hop_s hop_e masq_url masq_host hop_ok="0"
   ip="${1:-}"
   [[ -z "$ip" ]] && ip=$(get_public_ip)
   host=$(format_host_for_uri "$ip")
@@ -2445,19 +2724,26 @@ build_hy2_link() {
   [[ -z "$masq_host" ]] && masq_host="fonts.gstatic.com"
 
   if is_ipv6 "$ip"; then
-    tag="Hy2-IPv6"
+    tag="Hy2-v6"
   else
-    tag="Hy2-IPv4"
+    tag="Hy2-v4"
   fi
-  # 兼容 Throne 与 husi：保留 insecure=1、allowInsecure=1 与 sni，端口跳跃使用 mport=start-end
-  qs="insecure=1&allowInsecure=1&sni=${masq_host}"
+  # mport 是 NekoBox（PC/安卓）与 v2rayN 共同识别的端口跳跃参数。
+  # 只给 NAT 真正生效的地址族加；旧版本安装没有 V4/V6 标记时按可用处理
   if [[ "$(state_get HY2_HOP)" == "1" && -n "$hop_s" && -n "$hop_e" ]]; then
+    if is_ipv6 "$ip"; then
+      [[ "$(state_get HY2_HOP_V6)" != "0" ]] && hop_ok="1"
+    else
+      [[ "$(state_get HY2_HOP_V4)" != "0" ]] && hop_ok="1"
+    fi
+  fi
+  qs="insecure=1&sni=${masq_host}"
+  if [[ "$hop_ok" == "1" ]]; then
     qs+="&mport=${hop_s}-${hop_e}"
     tag="${tag}-hop"
   fi
   if [[ -n "$obfs" ]]; then
     qs+="&obfs=salamander&obfs-password=$(urlencode "$obfs")"
-    tag="${tag}-obfs"
   fi
   name=$(urlencode "$tag")
   echo "hysteria2://$(urlencode "$pass")@${host}:${port}?${qs}#${name}"
@@ -2476,11 +2762,14 @@ build_ws_link() {
   if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ || "$port" -lt 1 || "$port" -gt 65535 ]]; then
     die "XRAY_WS_PORT 无效（${port:-空}），请重装 VLESS+WS 或检查 state.env"
   fi
-  enc_path=$(urlencode "$path")
+  enc_path=$(urlencode "$path" "keep-slash")
   enc_host=$(urlencode "$host_hdr")
   h=$(format_host_for_uri "$addr")
   if [[ "$mode" == "direct" ]]; then
     name=$(urlencode "VLESS-WS-direct")
+    # 源站是自签证书，直连必须跳过校验。allowInsecure 是 v2rayN / NekoBox 的写法
+    # （PC 端 NekoBox 只要该参数非空即开启，安卓端认 1/true），insecure 是 sing-box 系客户端的写法；
+    # 两端各读各的，多带一个不影响，这样直连链接在哪边都不会因为证书校验失败而连不上
     echo "vless://${uuid}@${h}:${port}?encryption=none&security=tls&type=ws&host=${enc_host}&path=${enc_path}&sni=${enc_host}&fp=chrome&allowInsecure=1&insecure=1#${name}"
   else
     name=$(urlencode "VLESS-WS-CF")
@@ -2488,14 +2777,70 @@ build_ws_link() {
   fi
 }
 
+# 去掉 ANSI 转义后的可见宽度（逐行取最大值）
+_qr_visible_width() {
+  local line max=0 probe=$'\xe2\x96\x88' utf8=1
+  # 未配置 UTF-8 locale 的会话（LANG 为空即 C locale）里 ${#line} 数的是字节，一个方块字符会被算成 3 列；
+  # 这时先去掉 UTF-8 续字节再数，两种 locale 下得到的都是字符数
+  [[ "${#probe}" == "1" ]] || utf8=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=$(printf '%s' "$line" | sed $'s/\e\\[[0-9;]*m//g')
+    (( utf8 )) || line="${line//[$'\x80'-$'\xbf']/}"
+    (( ${#line} > max )) && max=${#line}
+  done
+  echo "$max"
+}
+
+# 控制终端的 "行 列"；拿不到（管道/无 tty）时输出为空
+_term_size() {
+  [[ -r /dev/tty && -w /dev/tty ]] || return 0
+  stty size < /dev/tty 2>/dev/null || true
+}
+
+# 渲染二维码文本：纠错级别 L（同样的内容二维码更小，手机更容易扫）
+_qr_render() {
+  local content="$1" margin="${2:-2}" qr=""
+  qr=$(qrencode -t ANSIUTF8 -l L -m "$margin" "$content" 2>/dev/null) \
+    && { printf '%s\n' "$qr"; return 0; }
+  # 终端不支持半块字符配色时的退路
+  qrencode -t UTF8 -l L -m "$margin" "$content" 2>/dev/null \
+    || qrencode -t ANSIUTF8 "$content" 2>/dev/null \
+    || qrencode -t UTF8 "$content" 2>/dev/null \
+    || true
+}
+
 print_qr() {
   local content="$1" title="${2:-QR}"
-  if command -v qrencode &>/dev/null; then
-    echo -e "  ${C_BOLD}--- ${title} 二维码 ---${C_RESET}"
-    qrencode -t ANSIUTF8 "$content" 2>/dev/null || qrencode -t UTF8 "$content" 2>/dev/null || true
-  else
+  if ! command -v qrencode &>/dev/null; then
     log_warn "未安装 qrencode，跳过二维码（apt install qrencode）"
+    return 0
   fi
+  local qr rows="" cols="" width=0 lines=0
+  read -r rows cols < <(_term_size) || true
+  qr=$(_qr_render "$content" 2)
+  if [[ -z "$qr" ]]; then
+    log_warn "二维码生成失败，请直接复制链接导入"
+    return 0
+  fi
+  # 二维码一旦被折行或截断就无法识别：先量一下放不放得下，
+  # 终端较窄时把留白边距从 2 降到 1，仍然放不下就明确提示
+  if [[ "$cols" =~ ^[0-9]+$ ]]; then
+    width=$(printf '%s\n' "$qr" | _qr_visible_width)
+    if (( cols < width + 2 )); then
+      qr=$(_qr_render "$content" 1)
+      width=$(printf '%s\n' "$qr" | _qr_visible_width)
+    fi
+  fi
+  if [[ "$rows" =~ ^[0-9]+$ && "$cols" =~ ^[0-9]+$ ]]; then
+    lines=$(printf '%s\n' "$qr" | wc -l)
+    if (( cols < width + 2 )); then
+      log_warn "二维码宽 ${width} 列，当前终端只有 ${cols} 列，终端列数不足会被折行而无法扫描：请把窗口拉宽，或直接复制链接导入"
+    elif (( rows < lines + 1 )); then
+      log_warn "二维码高 ${lines} 行，当前终端只有 ${rows} 行，显示不完整：请先把窗口拉高/最大化再扫码，或直接复制链接导入"
+    fi
+  fi
+  echo -e "  ${C_BOLD}--- ${title} 二维码 ---${C_RESET}"
+  printf '%s\n' "$qr"
 }
 
 emit_link_block() {
@@ -2510,14 +2855,7 @@ emit_link_block() {
 
 show_xray_link() {
   is_reality_installed || return 0
-  local ip6 ip4 link_primary link_v4
-  ip6=$(get_public_ipv6 2>/dev/null || true)
-  ip4=$(get_public_ipv4 2>/dev/null || true)
-  if is_ipv6 "$ip6"; then
-    link_primary=$(build_vless_link "$ip6")
-  else
-    link_primary=$(build_vless_link "${ip4:-$(get_public_ip)}")
-  fi
+  local addr addrs first=1
   ui_section "REALITY-Vision 节点信息"
   print_address_summary
   emit_line "端口    " "${C_GREEN}$(state_get XRAY_PORT)${C_RESET}  flow=xtls-rprx-vision"
@@ -2525,25 +2863,23 @@ show_xray_link() {
   emit_line "SNI     " "$(state_get XRAY_SNI)"
   emit_line "PBK     " "$(state_get XRAY_PUBKEY)"
   emit_line "SID     " "$(state_get XRAY_SHORTID)  fp=chrome"
-  emit_line "客户端  " "Throne / husi 均支持直接导入 vless:// 链接"
   hr
-  emit_link_block "REALITY 导入链接" "$link_primary"
-  if is_ipv6 "$ip6" && is_ipv4 "$ip4"; then
-    link_v4=$(build_vless_link "$ip4")
-    emit_link_block "REALITY IPv4 备用" "$link_v4"
-  fi
+  addrs=$(share_addrs)
+  # 没有检测到任何公网地址时的兜底（地址会是 127.0.0.1，上面的地址栏已提示需要手改）
+  [[ -z "$addrs" ]] && addrs=$(get_public_ip)
+  for addr in $addrs; do
+    if (( first )); then
+      emit_link_block "REALITY 导入链接" "$(build_vless_link "$addr")"
+      first=0
+    else
+      emit_link_block "REALITY IPv6 备用" "$(build_vless_link "$addr")"
+    fi
+  done
 }
 
 show_hy2_link() {
   is_hy2_installed || return 0
-  local ip6 ip4 link_primary link_v4 masq_url masq_host
-  ip6=$(get_public_ipv6 2>/dev/null || true)
-  ip4=$(get_public_ipv4 2>/dev/null || true)
-  if is_ipv6 "$ip6"; then
-    link_primary=$(build_hy2_link "$ip6")
-  else
-    link_primary=$(build_hy2_link "${ip4:-$(get_public_ip)}")
-  fi
+  local addr addrs first=1 masq_url masq_host hop_s hop_e
   masq_url=$(state_get "HY2_MASQ")
   masq_host=$(printf '%s' "$masq_url" | sed -E 's|^https?://([^/:]+).*|\1|')
   [[ -z "$masq_host" ]] && masq_host="fonts.gstatic.com"
@@ -2552,23 +2888,28 @@ show_hy2_link() {
   print_address_summary
   emit_line "主端口  " "${C_GREEN}$(state_get HY2_PORT)/UDP${C_RESET}"
   if [[ "$(state_get HY2_HOP)" == "1" ]]; then
-    emit_line "端口跳跃" "$(state_get HY2_HOP_START)-$(state_get HY2_HOP_END) → 主端口 (mport)"
+    hop_s=$(state_get HY2_HOP_START); hop_e=$(state_get HY2_HOP_END)
+    emit_line "端口跳跃" "UDP ${hop_s}-${hop_e} → 主端口（NekoBox 链接参数 mport）"
   else
     emit_line "端口跳跃" "未启用"
   fi
   emit_line "密码    " "$(state_get HY2_PASSWORD)"
   emit_line "混淆    " "salamander · $(state_get HY2_OBFS)"
-  emit_line "SNI/伪装" "${masq_host} · insecure=1 / allowInsecure=1"
-  emit_line "客户端  " "Throne / husi 导入后若未自动填 hop/obfs 可手动核对"
+  emit_line "SNI/伪装" "${masq_host} · insecure=1（自签证书，客户端需跳过校验）"
   local _tier _bw
-  _tier=$(state_get "HY2_TIER"); _bw=$(state_get "HY2_BW")
+  _tier=$(state_get HY2_TIER); _bw=$(state_get HY2_BW)
   [[ -n "$_tier" ]] && emit_line "档位    " "${_tier} · ${_bw:-auto}"
   hr
-  emit_link_block "Hysteria2 导入链接" "$link_primary"
-  if is_ipv6 "$ip6" && is_ipv4 "$ip4"; then
-    link_v4=$(build_hy2_link "$ip4")
-    emit_link_block "Hysteria2 IPv4 备用" "$link_v4"
-  fi
+  addrs=$(share_addrs)
+  [[ -z "$addrs" ]] && addrs=$(get_public_ip)
+  for addr in $addrs; do
+    if (( first )); then
+      emit_link_block "Hysteria2 导入链接" "$(build_hy2_link "$addr")"
+      first=0
+    else
+      emit_link_block "Hysteria2 IPv6 备用" "$(build_hy2_link "$addr")"
+    fi
+  done
 }
 
 show_ws_link() {
@@ -2590,7 +2931,7 @@ show_ws_link() {
   emit_line "链接端口" "${port}（CF/直连均用此端口，= 源站监听）"
   emit_line "Host/SNI" "$host"
   emit_line "客户端  " "域名/优选IP · ${port} · TLS · 无 flow"
-  emit_line "直连调试" "IP:${port} · TLS · allowInsecure · 无 flow"
+  emit_line "直连调试" "IP:${port} · TLS · 跳过证书校验 · 无 flow"
   emit_line "CF SSL  " "Full · 橙云 · 安全组 ${port}/tcp"
   if [[ "$port" != "443" ]]; then
     emit_line "注意    " "链接端口=${port} 非 443；强行改 443 会 521（除非 Origin Rule→${port}）"
@@ -2600,6 +2941,15 @@ show_ws_link() {
   hr
   emit_link_block "VLESS-WS-CF" "$link_cf"
   emit_link_block "VLESS-WS-direct(调试)" "$link_direct"
+}
+
+# NekoBox（PC 版 NekoRay / 安卓版 NekoBox for Android）的导入方式
+nekobox_import_tips() {
+  echo
+  log_tip "${C_BOLD}NekoBox 导入${C_RESET}${C_DIM}（链接已按 NekoBox PC/安卓两端的解析规则核对）${C_RESET}"
+  log_tip "PC 端  ：复制上面的链接 → 主界面「从剪贴板添加」；或用「扫描 QR Code」对准屏幕二维码"
+  log_tip "安卓端 ：主界面「添加服务器配置」→「扫描二维码」对准屏幕二维码；或复制链接后从剪贴板导入"
+  log_tip "小提示 ：二维码显示不全时把终端窗口拉大再扫；全部节点可一次导出：sudo cat ${SHARE_LINKS}"
 }
 
 show_all_links() {
@@ -2617,12 +2967,13 @@ show_all_links() {
   show_ws_link
   show_hy2_link
   share_flush_notice
+  nekobox_import_tips
 }
 
 run_diagnose() {
   ui_section "系统与协议连通诊断"
-  svc_active "$XRAY_SVC" 2>/dev/null && log_ok "Xray 服务运行中" || log_info "Xray 服务未运行"
-  svc_active "$HY2_SVC" 2>/dev/null && log_ok "Hysteria2 服务运行中" || log_info "Hysteria2 服务未运行"
+  if svc_active "$XRAY_SVC" 2>/dev/null; then log_ok "Xray 服务运行中"; else log_info "Xray 服务未运行"; fi
+  if svc_active "$HY2_SVC" 2>/dev/null; then log_ok "Hysteria2 服务运行中"; else log_info "Hysteria2 服务未运行"; fi
   if command -v ss &>/dev/null; then
     ss -lntup 2>/dev/null | grep -E 'vps_xray|vps_hysteria' | awk '{print "  "$1,$5}' || true
   fi
@@ -2639,7 +2990,10 @@ run_diagnose() {
       -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
       -H "Sec-WebSocket-Protocol: binary" \
       -H "Host: $(state_get XRAY_WS_HOST)" \
-      "https://127.0.0.1:${wp}$(state_get XRAY_WS_PATH)" 2>/dev/null || echo "000")
+      "https://127.0.0.1:${wp}$(state_get XRAY_WS_PATH)" 2>/dev/null) || true
+    # curl 连不上时 -w 仍会输出 000 且退出码非 0：只取第一行，拿不到三位状态码一律按 000 处理
+    code="${code%%$'\n'*}"
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
     if [[ "$code" == "101" ]]; then
       log_ok "本机 WS 握手返回 101"
     elif [[ "$code" == "400" || "$code" == "000" ]]; then
@@ -2650,8 +3004,35 @@ run_diagnose() {
   fi
   if is_hy2_installed; then
     log_ok "Hy2 主端口 :$(state_get HY2_PORT)/udp · hop=$(state_get HY2_HOP) · obfs=salamander"
+    local hp hs he hv4="skip" hv6="skip"
+    if [[ "$(state_get HY2_HOP)" == "1" ]]; then
+      # NAT 规则在重启后可能丢失：只检查不改写，丢了带 mport 的链接会连不上
+      hp=$(state_get HY2_PORT); hs=$(state_get HY2_HOP_START); he=$(state_get HY2_HOP_END)
+      if command -v iptables &>/dev/null; then
+        _hy2_nat_op iptables -C "$hp" "$hs" "$he" && hv4="ok" || hv4="missing"
+      fi
+      if command -v ip6tables &>/dev/null; then
+        _hy2_nat_op ip6tables -C "$hp" "$hs" "$he" && hv6="ok" || hv6="missing"
+      fi
+      if [[ "$hv4" != "missing" && "$hv6" != "missing" ]]; then
+        log_ok "端口跳跃 NAT 规则在位（IPv4: ${hv4} / IPv6: ${hv6}）"
+      else
+        log_err "端口跳跃 NAT 规则缺失（IPv4: ${hv4} / IPv6: ${hv6}），带 mport 的链接会连不上"
+        log_tip "重新安装一次 Hysteria2 即可恢复（主菜单 → 安装 → 2）"
+      fi
+      if svc_exists "$HY2_HOP_SVC"; then
+        log_ok "开机自动恢复跳跃规则：${HY2_HOP_SVC}"
+      else
+        log_warn "未安装开机自动恢复规则（${HY2_HOP_SVC}）"
+      fi
+    fi
   fi
-  [[ -f "$SHARE_LINKS" ]] && log_tip "已保存分享文件: cat ${SHARE_LINKS}"
+  # 最后显式 return 0：函数末尾若是会失败的 && 短语，返回码会传出去被 set -e 当成致命错误
+  # （分享文件不存在时，菜单里的“诊断”和 --diagnose 都会因此直接退出）
+  if [[ -f "$SHARE_LINKS" ]]; then
+    log_tip "已保存分享文件: cat ${SHARE_LINKS}"
+  fi
+  return 0
 }
 
 #-------------------------------------------------------------------------------
@@ -2673,19 +3054,19 @@ service_menu() {
     c=$(ask "选择操作" "0")
     case "$c" in
       1)
-        svc_exists "$XRAY_SVC" && systemctl restart "$XRAY_SVC" && log_ok "Xray 已重启" || true
-        svc_exists "$HY2_SVC" && systemctl restart "$HY2_SVC" && log_ok "Hy2 已重启" || true
+        svc_action restart "$XRAY_SVC" "Xray 已重启" "重启 Xray 失败"
+        svc_action restart "$HY2_SVC" "Hy2 已重启" "重启 Hy2 失败"
         ;;
       2)
-        svc_exists "$XRAY_SVC" && systemctl stop "$XRAY_SVC" && log_ok "Xray 已停止" || true
-        svc_exists "$HY2_SVC" && systemctl stop "$HY2_SVC" && log_ok "Hy2 已停止" || true
+        svc_action stop "$XRAY_SVC" "Xray 已停止" "停止 Xray 失败"
+        svc_action stop "$HY2_SVC" "Hy2 已停止" "停止 Hy2 失败"
         ;;
       3)
         svc_exists "$XRAY_SVC" && systemctl --no-pager -l status "$XRAY_SVC" || true
         svc_exists "$HY2_SVC" && systemctl --no-pager -l status "$HY2_SVC" || true
         ;;
-      4) systemctl restart "$XRAY_SVC" && log_ok "Xray 已重启" || log_err "重启 Xray 失败" ;;
-      5) systemctl restart "$HY2_SVC" && log_ok "Hy2 已重启" || log_err "重启 Hy2 失败" ;;
+      4) svc_action restart "$XRAY_SVC" "Xray 已重启" "重启 Xray 失败" "Xray 未安装，没有可重启的服务" ;;
+      5) svc_action restart "$HY2_SVC" "Hy2 已重启" "重启 Hy2 失败" "Hysteria2 未安装，没有可重启的服务" ;;
       6) run_diagnose ;;
       7)
         echo
@@ -2759,7 +3140,10 @@ menu_install() {
   done
   echo
   log_ok "所选协议安装完成 · 总耗时 $(( $(date +%s) - t0 ))s"
+  # 统一按当前状态重写分享文件：跳过重装的协议，其链接也不会从文件里消失
+  refresh_share_file
   share_flush_notice
+  nekobox_import_tips
 }
 
 menu_uninstall() {
@@ -2877,6 +3261,8 @@ usage() {
   --status    查看协议状态摘要
   --diagnose  执行连通性与配置诊断
   --links     输出全部节点链接与二维码并写入分享文件
+              链接按 NekoBox（PC / 安卓）与 v2rayN 的解析规则生成；
+              分享文件可直接「从文件导入」NekoBox，内容也可整体粘贴后「从剪贴板添加」
 
 分享文件位置:
   ${SHARE_LINKS} (权限 600，全部协议卸载后自动清理)
